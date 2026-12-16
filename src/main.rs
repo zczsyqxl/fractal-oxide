@@ -823,6 +823,52 @@ impl FractalApp {
             .filter(|(_, bookmark)| bookmark.name.contains(&self.bookmark_search))
     }
 
+    fn bookmark_list_ui(&mut self, ui: &mut egui::Ui) {
+        let mut load_index = None;
+        let mut delete_index = None;
+        egui::ScrollArea::vertical()
+            .max_height(BOOKMARK_SCROLL_HEIGHT)
+            .show(ui, |ui| {
+                let mut matches = self.matching_bookmarks().peekable();
+                if matches.peek().is_none() {
+                    ui.label("No matching bookmarks");
+                }
+                for (i, bookmark) in matches {
+                    ui.horizontal(|ui| {
+                        // Reserve one control and a gap before laying out the name.
+                        let spacing = ui.spacing();
+                        let text_width = ui.available_width()
+                            - spacing.interact_size.x
+                            - spacing.item_spacing.x
+                            - 2.0 * spacing.button_padding.x;
+                        let label = egui::WidgetText::from(&bookmark.name).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Truncate),
+                            text_width.max(0.0),
+                            egui::TextStyle::Button,
+                        );
+                        let truncated = label.elided;
+                        let load = ui.button(label);
+                        if load.clicked() {
+                            load_index = Some(i);
+                        }
+                        if truncated {
+                            load.on_hover_text(&bookmark.name);
+                        }
+                        if ui.button("×").clicked() {
+                            delete_index = Some(i);
+                        }
+                    });
+                }
+            });
+        if let Some(i) = load_index {
+            self.load_bookmark(i);
+        }
+        if let Some(i) = delete_index {
+            self.delete_bookmark(i);
+        }
+    }
+
     fn bookmark_search_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.bookmark_search)
@@ -1063,32 +1109,7 @@ impl eframe::App for FractalApp {
                 }
 
                 if show_bookmarks {
-                    let mut load_index = None;
-                    let mut delete_index = None;
-                    egui::ScrollArea::vertical()
-                        .max_height(BOOKMARK_SCROLL_HEIGHT)
-                        .show(ui, |ui| {
-                            let mut matches = self.matching_bookmarks().peekable();
-                            if matches.peek().is_none() {
-                                ui.label("No matching bookmarks");
-                            }
-                            for (i, bookmark) in matches {
-                                ui.horizontal(|ui| {
-                                    if ui.button(&bookmark.name).clicked() {
-                                        load_index = Some(i);
-                                    }
-                                    if ui.button("×").clicked() {
-                                        delete_index = Some(i);
-                                    }
-                                });
-                            }
-                        });
-                    if let Some(i) = load_index {
-                        self.load_bookmark(i);
-                    }
-                    if let Some(i) = delete_index {
-                        self.delete_bookmark(i);
-                    }
+                    self.bookmark_list_ui(ui);
                 }
 
                 if self.interaction.drag_start.is_some() {
@@ -1724,5 +1745,163 @@ mod bookmark_tests {
         assert_eq!(app.get_view().zoom, initial.zoom);
         frame(&mut app, false, vec![key(Key::Minus)]);
         assert!(app.get_view().zoom < initial.zoom);
+    }
+
+    const SCREEN: egui::Vec2 = egui::vec2(900.0, 950.0);
+    const PREFIX_LEN: usize = 120;
+    const STABLE_FRAMES: usize = 4;
+
+    struct BookmarkFrame {
+        names: Vec<egui::Rect>,
+        deletes: Vec<egui::Rect>,
+        canvas: egui::Rect,
+        tooltip: Option<egui::Rect>,
+    }
+
+    #[test]
+    fn bookmark_row_keeps_long_matches_visible_and_clickable() {
+        for scale in [1.0, 1.25, 1.5] {
+            check_bookmark_rows(scale);
+        }
+    }
+
+    fn check_bookmark_rows(scale: f32) {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        let mut app = app_with_bookmarks();
+        let name = format!("{}needle", "x".repeat(PREFIX_LEN));
+        app.bookmarks[1].name = name.clone();
+        app.bookmarks[3].name = name.clone();
+        app.bookmarks[2].zoom = 4.0;
+        ctx.memory_mut(|mem| mem.request_focus(egui::Id::new("bookmark_search")));
+        app.interaction.status_message = None;
+
+        let frame = |app: &mut FractalApp, events| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN / scale);
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut canvas = egui::Rect::NOTHING;
+            let output = ctx.run(input, |ctx| {
+                egui::SidePanel::left("controls")
+                    .default_width(CONTROL_PANEL_WIDTH)
+                    .show(ctx, |ui| {
+                        app.bookmark_search_ui(ui);
+                        if let Some((msg, _)) = &app.interaction.status_message {
+                            ui.label(msg);
+                        }
+                        app.bookmark_list_ui(ui);
+                    });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    canvas = ui.max_rect().intersect(ui.clip_rect()).intersect(screen);
+                });
+            });
+
+            // Read painted button bounds, including the scroll area's clipping.
+            let mut names = Vec::new();
+            let mut deletes = Vec::new();
+            let mut tooltip = None;
+            for pair in output.shapes.windows(2) {
+                let egui::Shape::Text(text) = &pair[1].shape else {
+                    continue;
+                };
+                let label = text.galley.text();
+                if label == name && !text.galley.elided {
+                    let full: String = text.galley.rows.iter().map(|row| row.text()).collect();
+                    assert_eq!(full, name);
+                    let rect = text.visual_bounding_rect();
+                    assert!(screen.contains_rect(rect) && pair[1].clip_rect.contains_rect(rect));
+                    tooltip = Some(rect);
+                    continue;
+                }
+                let egui::Shape::Rect(button) = &pair[0].shape else {
+                    continue;
+                };
+                if label != "×" && label != name && label != "Other" && label != "Start" {
+                    continue;
+                }
+                assert!(pair[0].clip_rect.contains_rect(button.rect));
+                assert!(button.rect.right() <= CONTROL_PANEL_WIDTH);
+                if label == "×" {
+                    deletes.push(button.rect);
+                } else {
+                    assert_eq!(text.galley.elided, label == name);
+                    names.push(button.rect);
+                }
+            }
+            assert!(canvas.width() > CONTROL_PANEL_WIDTH);
+            BookmarkFrame {
+                names,
+                deletes,
+                canvas,
+                tooltip,
+            }
+        };
+
+        let BookmarkFrame {
+            names,
+            deletes,
+            canvas,
+            tooltip,
+        } = frame(&mut app, vec![egui::Event::Text("needle".into())]);
+        assert_eq!(app.bookmark_search, "needle");
+        assert!(tooltip.is_none());
+        assert_eq!((names.len(), deletes.len()), (2, 2));
+        let row = names[1].union(deletes[1]);
+        println!(
+            "scale={scale} row={row:?} delete={:?} canvas={canvas:?}",
+            deletes[1]
+        );
+        for _ in 0..STABLE_FRAMES {
+            let next = frame(&mut app, vec![]);
+            assert_eq!(next.names, names);
+            assert_eq!(next.deletes, deletes);
+            assert_eq!(next.canvas, canvas);
+        }
+        let hover = egui::Event::PointerMoved(names[1].center());
+        frame(&mut app, vec![hover]);
+        let mut tooltip = None;
+        for _ in 0..STABLE_FRAMES {
+            tooltip = frame(&mut app, vec![]).tooltip;
+        }
+        println!("full name tooltip={tooltip:?}");
+        assert!(tooltip.is_some());
+
+        let click = |app: &mut FractalApp, rect: egui::Rect| {
+            let pos = rect.center();
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(app, vec![egui::Event::PointerMoved(pos), button]);
+            }
+        };
+        click(&mut app, names[1]);
+        assert_eq!(app.get_view().zoom, 8.0);
+        let deletes = frame(&mut app, vec![]).deletes;
+        click(&mut app, deletes[1]);
+        assert_eq!(indices(&app), [1]);
+        assert_ne!(app.bookmarks[1].zoom, 8.0);
+
+        app.bookmark_search.clear();
+        let all = frame(&mut app, vec![]);
+        assert_eq!((all.names.len(), all.deletes.len()), (3, 3));
+        click(&mut app, all.names[2]);
+        assert_eq!(app.get_view().zoom, 4.0);
+        let deletes = frame(&mut app, vec![]).deletes;
+        click(&mut app, deletes[2]);
+        assert_eq!(app.bookmarks.len(), 2);
+        assert_eq!(app.bookmarks[0].name, "Start");
+        assert_eq!(app.bookmarks[1].name, name);
     }
 }
