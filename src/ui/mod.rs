@@ -174,6 +174,7 @@ impl FractalControls {
                         PaletteType::Ice => "Ice",
                         PaletteType::Grayscale => "Grayscale",
                         PaletteType::Psychedelic => "Psychedelic",
+                        PaletteType::Violet => "Violet",
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
@@ -193,6 +194,7 @@ impl FractalControls {
                             PaletteType::Psychedelic,
                             "Psychedelic",
                         );
+                        ui.selectable_value(&mut self.palette_type, PaletteType::Violet, "Violet");
                     });
             });
 
@@ -279,5 +281,68 @@ impl FractalControls {
         if palette_changed {
             *changed = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fractal::Mandelbrot;
+    use egui::{Event, FullOutput, PointerButton, RawInput, Shape};
+
+    fn label_center(output: &FullOutput, label: &str) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing label: {label}"))
+    }
+
+    #[test]
+    fn test_select_violet_requests_render() {
+        let ctx = egui::Context::default();
+        let mut controls = FractalControls::default();
+        let mut fractal: Box<dyn Fractal> = Box::new(Mandelbrot::default());
+        let status = RenderStatus::new(false, 0.0, None, 1);
+        let mut changed = false;
+        let mut frame = |events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        controls.ui(ui, &mut fractal, &mut changed, &status);
+                    });
+                },
+            )
+        };
+
+        // Use the displayed labels so the test follows layout and font changes.
+        let mut output = frame(vec![]);
+        for label in ["Classic", "Violet"] {
+            let pos = label_center(&output, label);
+            for pressed in [true, false] {
+                frame(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            output = frame(vec![]);
+        }
+        label_center(&output, "Violet");
+        assert_eq!(controls.palette_type, PaletteType::Violet);
+        assert!(changed);
     }
 }

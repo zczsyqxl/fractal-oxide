@@ -422,6 +422,7 @@ impl FractalApp {
             PaletteType::Ice => "ice",
             PaletteType::Grayscale => "grayscale",
             PaletteType::Psychedelic => "psychedelic",
+            PaletteType::Violet => "violet",
         };
 
         let base_width = image.width() as u32;

@@ -9,6 +9,8 @@ static FIRE_PALETTE: OnceLock<FirePalette> = OnceLock::new();
 static ICE_PALETTE: OnceLock<IcePalette> = OnceLock::new();
 static GRAYSCALE_PALETTE: OnceLock<GrayscalePalette> = OnceLock::new();
 static PSYCHEDELIC_PALETTE: OnceLock<PsychedelicPalette> = OnceLock::new();
+static VIOLET_PALETTE: OnceLock<VioletPalette> = OnceLock::new();
+const VIOLET_RGB: [f32; 3] = [160.0, 80.0, 240.0];
 
 /// Available color palette types for fractal rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -19,6 +21,7 @@ pub enum PaletteType {
     Ice,
     Grayscale,
     Psychedelic,
+    Violet,
 }
 
 /// Trait for color palettes.
@@ -145,6 +148,21 @@ impl Palette for PsychedelicPalette {
     }
 }
 
+/// Linear RGB gradient from black to violet, truncating fractional channel values.
+pub struct VioletPalette;
+
+impl Palette for VioletPalette {
+    fn name(&self) -> &str {
+        "Violet"
+    }
+
+    fn color(&self, t: f32) -> Color32 {
+        let t = t.clamp(0.0, 1.0);
+        let [r, g, b] = VIOLET_RGB.map(|channel| (channel * t) as u8);
+        Color32::from_rgb(r, g, b)
+    }
+}
+
 /// Interpolates between a list of RGB colors.
 ///
 /// t should be in range [0.0, 1.0]. Colors are evenly spaced across this range.
@@ -213,6 +231,9 @@ pub fn get_color(palette_type: PaletteType, t: f32, offset: f32) -> Color32 {
         PaletteType::Ice => ICE_PALETTE.get_or_init(|| IcePalette).color(adjusted_t),
         PaletteType::Grayscale => GRAYSCALE_PALETTE
             .get_or_init(|| GrayscalePalette)
+            .color(adjusted_t),
+        PaletteType::Violet => VIOLET_PALETTE
+            .get_or_init(|| VioletPalette)
             .color(adjusted_t),
         PaletteType::Psychedelic => PSYCHEDELIC_PALETTE
             .get_or_init(|| PsychedelicPalette)
@@ -293,6 +314,114 @@ mod tests {
     }
 
     #[test]
+    fn test_violet_gradient() {
+        assert_eq!(VioletPalette.name(), "Violet");
+        for (t, [r, g, b]) in [
+            (-1.0, [0, 0, 0]),
+            (0.0, [0, 0, 0]),
+            (0.01, [1, 0, 2]),
+            (0.25, [40, 20, 60]),
+            (0.5, [80, 40, 120]),
+            (0.75, [120, 60, 180]),
+            (1.0, [160, 80, 240]),
+            (2.0, [160, 80, 240]),
+        ] {
+            let expected = Color32::from_rgb(r, g, b);
+            assert_eq!(get_color(PaletteType::Violet, t, 0.0), expected, "t={t}");
+            assert_eq!(get_color(PaletteType::Violet, t, 0.5), expected, "t={t}");
+        }
+    }
+
+    #[test]
+    fn test_palette_config_and_bookmark_compatibility() {
+        use crate::{AppConfig, FractalApp};
+
+        assert_eq!(AppConfig::default().default_palette, PaletteType::Classic);
+        for (name, palette, [r, g, b]) in [
+            ("Classic", PaletteType::Classic, [0, 255, 127]),
+            ("Fire", PaletteType::Fire, [255, 63, 0]),
+            ("Ice", PaletteType::Ice, [0, 63, 255]),
+            ("Grayscale", PaletteType::Grayscale, [127, 127, 127]),
+            ("Psychedelic", PaletteType::Psychedelic, [0, 127, 127]),
+            ("Violet", PaletteType::Violet, [80, 40, 120]),
+        ] {
+            let config: AppConfig = serde_json::from_value(serde_json::json!({
+                "window_width": 800,
+                "window_height": 600,
+                "default_iterations": 200,
+                "default_fractal": "Mandelbrot",
+                "default_palette": name,
+                "supersampling_enabled": false,
+                "adaptive_iterations": false,
+                "bookmarks": [{
+                    "name": "Legacy",
+                    "fractal_type": "Mandelbrot",
+                    "center_x": -0.5,
+                    "center_y": 0.0,
+                    "zoom": 1.0,
+                    "max_iterations": 200,
+                    "palette_type": name
+                }]
+            }))
+            .unwrap();
+            let app = FractalApp::new(&config);
+            assert_eq!(app.controls.palette_type, palette);
+            assert_eq!(app.get_view().palette_type, palette);
+            assert_eq!(app.bookmarks[0].palette_type, palette);
+            let saved = serde_json::to_value(config).unwrap();
+            assert_eq!(saved["default_palette"], name);
+            assert_eq!(saved["bookmarks"][0]["palette_type"], name);
+            assert_eq!(get_color(palette, 0.5, 0.0), Color32::from_rgb(r, g, b));
+        }
+    }
+
+    #[test]
+    fn test_violet_render_and_png() {
+        use crate::color_pipeline::ColorPipeline;
+        use crate::{AppConfig, FractalApp, RenderConfig};
+        use image::{ImageFormat, RgbImage};
+        use std::io::Cursor;
+
+        let mut app = FractalApp::new(&AppConfig {
+            default_palette: PaletteType::Violet,
+            default_iterations: 4,
+            ..Default::default()
+        });
+        let config = RenderConfig {
+            width: 8,
+            height: 8,
+            supersampling: false,
+            max_iterations: app.controls.max_iterations,
+            palette_type: app.controls.palette_type,
+            palette_offset: app.controls.palette_offset,
+            color_pipeline: ColorPipeline::from_type(app.controls.color_processor_type),
+        };
+        let view = app.get_view();
+        let engine = &mut app.render.engine;
+        engine.start_render(&config);
+        engine.render_full_chunk(app.fractal.as_ref(), &view, &config, 0, config.height);
+        let pixels = engine.finalize(&config).unwrap();
+        assert!(pixels.contains(&Color32::BLACK));
+        assert!(pixels.contains(&Color32::from_rgb(80, 40, 120)));
+
+        // Compare each screen pixel with the same point in the 2x PNG export.
+        let (width, height) = (config.width * 2, config.height * 2);
+        let mut image = RgbImage::new(width, height);
+        app.render_high_res(&mut image, width, height).unwrap();
+        let mut png = Cursor::new(Vec::new());
+        image.write_to(&mut png, ImageFormat::Png).unwrap();
+        let decoded = image::load_from_memory_with_format(png.get_ref(), ImageFormat::Png)
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(decoded.dimensions(), (width, height));
+        for (i, pixel) in pixels.iter().enumerate() {
+            let x = i as u32 % config.width;
+            let y = i as u32 / config.width;
+            assert_eq!(decoded.get_pixel(x * 2, y * 2).0, pixel.to_array()[..3]);
+        }
+    }
+
+    #[test]
     fn test_interpolate_monotonic() {
         // Classic palette should produce smoothly varying colors
         let p = ClassicPalette;
@@ -327,6 +456,7 @@ mod tests {
             PaletteType::Ice,
             PaletteType::Grayscale,
             PaletteType::Psychedelic,
+            PaletteType::Violet,
         ] {
             for i in 0..=10 {
                 let t = i as f32 / 10.0;
