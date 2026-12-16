@@ -823,6 +823,74 @@ impl FractalApp {
             .filter(|(_, bookmark)| bookmark.name.contains(&self.bookmark_search))
     }
 
+    fn bookmark_name_preview(ui: &mut egui::Ui, load: egui::Response, index: usize, name: &str) {
+        let id = ui.make_persistent_id(("bookmark_name", index, name));
+        let opening = load.secondary_clicked();
+        if opening {
+            ui.memory_mut(|mem| mem.open_popup(id));
+        }
+
+        let open = ui.memory(|mem| mem.is_popup_open(id));
+        if !open && !load.hovered() {
+            return;
+        }
+        let screen = ui.ctx().screen_rect();
+        let margin =
+            egui::Frame::popup(ui.style()).total_margin().sum() + 2.0 * ui.spacing().item_spacing;
+        let width = (screen.width() - margin.x).clamp(0.0, ui.spacing().tooltip_width);
+        let above = load.rect.top() - screen.top();
+        let below = screen.bottom() - load.rect.bottom();
+        let height = (above.max(below) - margin.y).max(0.0);
+
+        if !open {
+            load.on_hover_ui(|ui| {
+                ui.set_max_width(width);
+                let text = egui::WidgetText::from(name).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Wrap),
+                    width,
+                    egui::TextStyle::Body,
+                );
+                if text.size().y <= height {
+                    ui.label(text);
+                } else {
+                    ui.add(egui::Label::new("Right-click to read the full name").wrap());
+                }
+            });
+            return;
+        }
+
+        let side = if above > below {
+            egui::AboveOrBelow::Above
+        } else {
+            egui::AboveOrBelow::Below
+        };
+        egui::popup::popup_above_or_below_widget(
+            ui,
+            id,
+            &load,
+            side,
+            egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                let mut scroll = egui::ScrollArea::vertical().max_height(height);
+                if opening {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+                scroll.show(ui, |ui| {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.add(egui::Label::new(name).wrap());
+                    });
+                });
+                // At either end, keep unused wheel input out of the list and canvas.
+                if ui.rect_contains_pointer(ui.min_rect()) {
+                    ui.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+                }
+            },
+        );
+    }
+
     fn bookmark_list_ui(&mut self, ui: &mut egui::Ui) {
         let mut load_index = None;
         let mut delete_index = None;
@@ -853,7 +921,7 @@ impl FractalApp {
                             load_index = Some(i);
                         }
                         if truncated {
-                            load.on_hover_text(&bookmark.name);
+                            Self::bookmark_name_preview(ui, load, i, &bookmark.name);
                         }
                         if ui.button("×").clicked() {
                             delete_index = Some(i);
@@ -1745,6 +1813,246 @@ mod bookmark_tests {
         assert_eq!(app.get_view().zoom, initial.zoom);
         frame(&mut app, false, vec![key(Key::Minus)]);
         assert!(app.get_view().zoom < initial.zoom);
+    }
+
+    const NARROW: egui::Vec2 = egui::vec2(400.0, 550.0);
+    const LARGE: egui::Vec2 = egui::vec2(900.0, 1200.0);
+    const SCALES: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
+    const REVIEW_LENGTH: usize = 174;
+    const SHORT_LENGTH: usize = 64;
+
+    struct PreviewTest {
+        ctx: egui::Context,
+        app: FractalApp,
+        screen: egui::Rect,
+        scale: f32,
+        name: String,
+        near_bottom: bool,
+    }
+
+    impl PreviewTest {
+        fn new(scale: f32, size: egui::Vec2, length: usize) -> Self {
+            let ctx = egui::Context::default();
+            ctx.style_mut(|style| style.interaction.tooltip_delay = 0.0);
+            let mut app = FractalApp::new(&AppConfig::default());
+            let prefix = "Bookmark ";
+            let suffix = " Rare End";
+            let word = "x".repeat(length - prefix.len() - suffix.len());
+            let name = format!("{prefix}{word}{suffix}");
+            app.add_bookmark(name.clone());
+            app.bookmark_search = "Rare End".to_owned();
+            Self {
+                ctx,
+                app,
+                screen: egui::Rect::from_min_size(egui::Pos2::ZERO, size),
+                scale,
+                name,
+                near_bottom: false,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            let mut input = egui::RawInput {
+                screen_rect: Some(self.screen),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(self.scale);
+            self.ctx.run(input, |ctx| {
+                egui::SidePanel::left("controls")
+                    .default_width(CONTROL_PANEL_WIDTH)
+                    .show(ctx, |ui| {
+                        if self.near_bottom {
+                            ui.add_space(self.screen.height() - BOOKMARK_SCROLL_HEIGHT);
+                        }
+                        self.app.bookmark_search_ui(ui);
+                        self.app.bookmark_list_ui(ui);
+                    });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(ui.max_rect().is_positive());
+                });
+            })
+        }
+
+        fn hover(&mut self) -> (egui::Pos2, egui::FullOutput) {
+            let mut output = self.frame(vec![]);
+            let point = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.elided && t.galley.text() == self.name => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("Expected a truncated bookmark button");
+            self.frame(vec![egui::Event::PointerMoved(point)]);
+            for _ in 0..STABLE_FRAMES {
+                output = self.frame(vec![]);
+            }
+            (point, output)
+        }
+
+        fn visible(&self, output: &egui::FullOutput) -> (egui::Rect, Vec<usize>) {
+            for shape in &output.shapes {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    continue;
+                };
+                if text.galley.elided || text.galley.text() != self.name {
+                    continue;
+                }
+                let clip = self.screen.intersect(shape.clip_rect);
+                let glyphs = text.galley.rows.iter().flat_map(|row| &row.glyphs);
+                assert_eq!(glyphs.clone().map(|g| g.chr).collect::<String>(), self.name);
+                let mut visible = Vec::new();
+                for (i, glyph) in glyphs.enumerate() {
+                    let uv = glyph.uv_rect;
+                    let rect = if uv.is_nothing() {
+                        glyph.logical_rect()
+                    } else {
+                        egui::Rect::from_min_size(glyph.pos + uv.offset, uv.size)
+                    };
+                    if clip.contains_rect(rect.translate(text.pos.to_vec2())) {
+                        visible.push(i);
+                    }
+                }
+                return (text.visual_bounding_rect(), visible);
+            }
+            panic!("Expected a full bookmark name");
+        }
+    }
+
+    #[test]
+    fn bookmark_preview_fits_review_viewports() {
+        let mut failures = 0;
+        for scale in SCALES {
+            for (size, length) in [
+                (LARGE / scale, REVIEW_LENGTH),
+                (NARROW, SHORT_LENGTH),
+                (NARROW, REVIEW_LENGTH),
+            ] {
+                let mut test = PreviewTest::new(scale, size, length);
+                let (_, output) = test.hover();
+                let (bounds, visible) = test.visible(&output);
+                println!(
+                    "scale={scale} screen={size:?} length={length} bounds={bounds:?} \
+                     visible={} first={:?} last={:?}",
+                    visible.len(),
+                    visible.first(),
+                    visible.last()
+                );
+                if visible.len() != length {
+                    failures += 1;
+                }
+            }
+        }
+        assert_eq!(failures, 0);
+    }
+
+    const TALL_LENGTH: usize = 6000;
+    const WHEEL_STEPS: usize = 30;
+    const WHEEL_POINTS: f32 = 6.0;
+    const MAX_SCROLLS: usize = 20;
+
+    #[test]
+    fn bookmark_preview_scrolls_without_losing_glyphs_or_leaking_wheel_input() {
+        for scale in SCALES {
+            check_scrolling_preview(scale, false);
+            check_scrolling_preview(scale, true);
+        }
+    }
+
+    fn check_scrolling_preview(scale: f32, near_bottom: bool) {
+        let mut test = PreviewTest::new(scale, NARROW, TALL_LENGTH);
+        test.near_bottom = near_bottom;
+        let (point, hover) = test.hover();
+        assert!(hover.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(t)
+                if t.galley.text() == "Right-click to read the full name"
+        )));
+        let open = |test: &mut PreviewTest| {
+            for pressed in [true, false] {
+                test.frame(vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            assert!(test.ctx.memory(|mem| mem.any_popup_open()));
+            // Move off the button into the reader, over the underlying canvas.
+            let inside = egui::pos2(
+                (CONTROL_PANEL_WIDTH + NARROW.x) / 2.0,
+                test.screen.center().y,
+            );
+            test.frame(vec![egui::Event::PointerMoved(inside)]);
+            for _ in 0..STABLE_FRAMES {
+                test.frame(vec![]);
+            }
+        };
+        open(&mut test);
+        let mut read = vec![false; TALL_LENGTH];
+        let mut spans = Vec::new();
+        for step in 0..MAX_SCROLLS {
+            let output = test.frame(vec![]);
+            let (_, visible) = test.visible(&output);
+            let first = *visible.first().expect("No visible glyphs");
+            let last = *visible.last().unwrap();
+            spans.push((first, last, visible.len()));
+            for index in visible {
+                read[index] = true;
+            }
+            if step == 0 {
+                assert_eq!(first, 0);
+                assert!(last < TALL_LENGTH - 1);
+            }
+            let wheel = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -WHEEL_POINTS),
+                modifiers: egui::Modifiers::NONE,
+            };
+            test.frame(vec![wheel; WHEEL_STEPS]);
+            assert_eq!(test.ctx.input(|i| i.smooth_scroll_delta.y), 0.0);
+            if last == TALL_LENGTH - 1 {
+                break;
+            }
+        }
+        println!("scale={scale} bottom={near_bottom} visible glyph ranges={spans:?}");
+        assert_eq!(read.iter().position(|seen| !seen), None);
+        test.frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!test.ctx.memory(|mem| mem.any_popup_open()));
+        test.frame(vec![]);
+        open(&mut test);
+        let output = test.frame(vec![]);
+        assert_eq!(test.visible(&output).1.first(), Some(&0));
+        let outside = test.screen.right_top() + egui::vec2(-1.0, 1.0);
+        for pressed in [true, false] {
+            test.frame(vec![
+                egui::Event::PointerMoved(outside),
+                egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(!test.ctx.memory(|mem| mem.any_popup_open()));
+        assert_eq!(test.app.bookmark_search, "Rare End");
+        assert_eq!(test.app.bookmarks.len(), 1);
     }
 
     const SCREEN: egui::Vec2 = egui::vec2(900.0, 950.0);
