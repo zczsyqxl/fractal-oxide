@@ -36,6 +36,7 @@ const MINIMAP_MAX_ITER: u32 = 50;
 const MINIMAP_MAP_RANGE: f64 = 4.0;
 const CONTROL_PANEL_WIDTH: f32 = 280.0;
 const BOOKMARK_SCROLL_HEIGHT: f32 = 150.0;
+const SAVE_ERROR_SCROLL_HEIGHT: f32 = 160.0;
 const ZOOM_KEYBOARD_FACTOR: f64 = 1.5;
 const PAN_AMOUNT_BASE: f64 = 0.5;
 const SCROLL_ZOOM_SENSITIVITY: f64 = 0.01;
@@ -198,6 +199,7 @@ struct InteractionState {
     zoom_preview: Option<ZoomPreview>,
     mouse_fractal_pos: Option<(f64, f64)>,
     status_message: Option<(String, Instant)>,
+    show_save_error: bool,
 }
 
 struct FractalApp {
@@ -459,11 +461,13 @@ impl FractalApp {
 
     fn save_and_report(&mut self, directory: &Path, shortcut: bool) {
         let scale = if shortcut { 1 } else { self.export_scale };
-        let message = match self.save_image(directory, scale) {
-            Ok(path) => format!("Saved {scale}x: {}", path.display()),
-            Err(error) => format!("Error: {error}"),
-        };
-        self.set_status(message);
+        match self.save_image(directory, scale) {
+            Ok(path) => self.set_status(format!("Saved {scale}x: {}", path.display())),
+            Err(error) => {
+                self.set_status(format!("Error: {error}"));
+                self.interaction.show_save_error = true;
+            }
+        }
     }
 
     fn render_high_res(
@@ -532,6 +536,7 @@ impl FractalApp {
             palette_type: PaletteType::Classic,
             color_processor_type: color_pipeline::ColorProcessorType::default(),
         };
+        self.controls.color_processor_type = default_view.color_processor_type;
         self.set_view(default_view);
 
         // Reset controls
@@ -714,10 +719,14 @@ impl FractalApp {
     }
 
     fn set_status(&mut self, message: String) {
+        self.interaction.show_save_error = false;
         self.interaction.status_message = Some((message, Instant::now()));
     }
 
     fn check_status_timeout(&mut self) {
+        if self.interaction.show_save_error {
+            return;
+        }
         if let Some((_, timestamp)) = self.interaction.status_message {
             if timestamp.elapsed().as_secs_f64() > STATUS_TIMEOUT_SECS {
                 self.interaction.status_message = None;
@@ -903,7 +912,7 @@ impl FractalApp {
         }
     }
 
-    fn update_ui(&mut self, ctx: &egui::Context) {
+    fn update_ui(&mut self, ctx: &egui::Context, images_dir: impl FnOnce() -> PathBuf) {
         self.check_status_timeout();
 
         // Track actual window size for saving on exit
@@ -1091,13 +1100,13 @@ impl FractalApp {
 
                 // Apply all controls first and save once, even if both actions fired.
                 if save_clicked || save_shortcut {
-                    let directory =
-                        AppConfig::images_dir().unwrap_or_else(AppConfig::images_dir_fallback);
-                    self.save_and_report(&directory, save_shortcut);
+                    self.save_and_report(&images_dir(), save_shortcut);
                 }
 
-                if let Some((msg, _)) = &self.interaction.status_message {
-                    ui.label(egui::RichText::new(msg).color(egui::Color32::YELLOW));
+                if !self.interaction.show_save_error {
+                    if let Some((msg, _)) = &self.interaction.status_message {
+                        ui.label(egui::RichText::new(msg).color(egui::Color32::YELLOW));
+                    }
                 }
 
                 if self.interaction.drag_start.is_some() {
@@ -1138,6 +1147,28 @@ impl FractalApp {
                     self.show_about_dialog = true;
                 }
             });
+
+        // Keep errors independent of the sidebar height and bookmark list.
+        if self.interaction.show_save_error {
+            egui::Window::new("PNG export failed")
+                .open(&mut self.interaction.show_save_error)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(CONTROL_PANEL_WIDTH)
+                .show(ctx, |ui| {
+                    if let Some((message, _)) = &self.interaction.status_message {
+                        egui::ScrollArea::vertical()
+                            .max_height(SAVE_ERROR_SCROLL_HEIGHT)
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(message).wrap());
+                            });
+                    }
+                });
+            if !self.interaction.show_save_error {
+                self.interaction.status_message = None;
+            }
+        }
 
         // About dialog
         if self.show_about_dialog {
@@ -1586,7 +1617,9 @@ impl FractalApp {
 
 impl eframe::App for FractalApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.update_ui(ctx);
+        self.update_ui(ctx, || {
+            AppConfig::images_dir().unwrap_or_else(AppConfig::images_dir_fallback)
+        });
     }
 
     fn on_exit(&mut self, _ctx: Option<&eframe::glow::Context>) {
@@ -1770,7 +1803,9 @@ mod palette_render_tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, TEST_WINDOW)),
             ..Default::default()
         };
-        ctx.run(input, |ctx| app.update_ui(ctx))
+        ctx.run(input, |ctx| {
+            app.update_ui(ctx, || panic!("Unexpected export during palette rendering"))
+        })
     }
 
     fn select(app: &mut FractalApp, palette: PaletteType) {

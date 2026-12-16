@@ -375,4 +375,290 @@ mod tests {
             assert!(gray.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
         }
     }
+
+    // Drive the same controls, paint passes and renderer used by eframe. Only
+    // the destination is injected, so tests never resolve a user's images path.
+    struct TestUi {
+        ctx: egui::Context,
+        app: FractalApp,
+        screen: egui::Rect,
+        directory: PathBuf,
+    }
+
+    impl TestUi {
+        fn new(directory: PathBuf, width: f32, height: f32) -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                app: FractalApp::new(&AppConfig::default()),
+                screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height)),
+                directory,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(self.screen),
+                events,
+                ..Default::default()
+            };
+            self.ctx.run(input, |ctx| {
+                self.app.update_ui(ctx, || self.directory.clone())
+            })
+        }
+
+        fn click(&mut self, label: &str) {
+            let frame = self.frame(vec![]);
+            let pos = frame
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        let rect = text.visual_bounding_rect();
+                        if text.galley.text() == label && shape.clip_rect.contains(rect.center()) {
+                            return Some(rect.center());
+                        }
+                    }
+                    None
+                })
+                .unwrap_or_else(|| panic!("Missing visible button {label}"));
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+
+        fn save(&mut self, shortcut: bool) {
+            if shortcut {
+                for pressed in [true, false] {
+                    self.frame(vec![egui::Event::Key {
+                        key: egui::Key::S,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+            } else {
+                self.click("Save (S)");
+            }
+        }
+
+        fn settle(&mut self) -> egui::FullOutput {
+            for _ in 0..150 {
+                let output = self.frame(vec![]);
+                let render = &self.app.render;
+                if !render.needs_render && !render.is_rendering && !render.texture_dirty {
+                    return output;
+                }
+            }
+            panic!("Renderer did not settle");
+        }
+    }
+
+    #[test]
+    fn save_errors_are_readable_in_short_windows() {
+        let dir = TestDir::new();
+        let mut long = dir.0.clone();
+        for _ in 0..6 {
+            long.push("long-directory-".repeat(8));
+        }
+        fs::create_dir_all(&long).unwrap();
+        let mut unreadable = Vec::new();
+        for parent in [&dir.0, &long] {
+            let path = parent.join("images");
+            fs::write(&path, b"keep").unwrap();
+            let cause = fs::create_dir_all(&path).unwrap_err();
+            let message = format!("Error: Cannot create directory {}: {cause}", path.display());
+            for (width, height) in [(400.0, 550.0), (400.0, 600.0), (320.0, 460.0)] {
+                for shortcut in [true, false] {
+                    let mut ui = TestUi::new(path.clone(), width, height);
+                    for index in 0..12 {
+                        ui.app.add_bookmark(format!("Bookmark {index}"));
+                    }
+                    ui.settle();
+                    ui.save(shortcut);
+                    if width == 320.0 {
+                        // Also read the error after ordinary status messages would expire.
+                        let (_, time) = ui.app.interaction.status_message.as_mut().unwrap();
+                        *time -= std::time::Duration::from_secs_f64(crate::STATUS_TIMEOUT_SECS);
+                    }
+                    ui.frame(vec![]);
+                    let mut events = vec![];
+                    let mut seen = Vec::new();
+                    let mut first_y = None;
+                    let mut scrolled = false;
+                    for _ in 0..40 {
+                        let frame = ui.frame(events);
+                        let Some((text, clip)) = frame.shapes.iter().find_map(|shape| {
+                            if let egui::Shape::Text(text) = &shape.shape {
+                                if text.galley.text() == message {
+                                    return Some((text, shape.clip_rect.intersect(ui.screen)));
+                                }
+                            }
+                            None
+                        }) else {
+                            break;
+                        };
+                        let rows = &text.galley.rows;
+                        if seen.is_empty() {
+                            seen.resize(rows.len(), false);
+                            first_y = Some(text.pos.y);
+                            println!(
+                                "UI height={height} shortcut={shortcut} bytes={} cause={cause} \
+                                 bounds={:?} clip={clip:?}",
+                                message.len(),
+                                text.visual_bounding_rect()
+                            );
+                        }
+                        scrolled |= text.pos.y < first_y.unwrap();
+                        for (row, visible) in rows.iter().zip(&mut seen) {
+                            let bounds = row.visuals.mesh_bounds.translate(text.pos.to_vec2());
+                            *visible |= clip.contains_rect(bounds);
+                        }
+                        if seen.iter().all(|v| *v) {
+                            break;
+                        }
+                        events = vec![
+                            egui::Event::PointerMoved(clip.center()),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0.0, -36.0),
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ];
+                    }
+                    let count = seen.iter().filter(|v| **v).count();
+                    println!(
+                        "UI height={height} shortcut={shortcut} bytes={} \
+                         rows={count}/{} scrolled={scrolled}",
+                        message.len(),
+                        seen.len()
+                    );
+                    if seen.is_empty() || count != seen.len() {
+                        unreadable.push((height, shortcut, message.len(), count, seen.len()));
+                    }
+                    assert_eq!(ui.app.bookmarks.len(), 12);
+                    assert_eq!(fs::read(&path).unwrap(), b"keep");
+                }
+            }
+        }
+        assert!(
+            unreadable.is_empty(),
+            "unreadable (height, shortcut, bytes, visible, total): {unreadable:?}"
+        );
+    }
+
+    fn expected_pixels(
+        app: &FractalApp,
+        processor: crate::color_pipeline::ColorProcessorType,
+        width: u32,
+        height: u32,
+    ) -> Vec<egui::Color32> {
+        let config = crate::RenderConfig {
+            width,
+            height,
+            supersampling: false,
+            max_iterations: crate::DEFAULT_ITERATIONS,
+            palette_type: PaletteType::Classic,
+            palette_offset: 0.0,
+            color_pipeline: crate::color_pipeline::ColorPipeline::from_type(processor),
+        };
+        let mut engine = crate::RenderEngine::default();
+        engine.start_render(&config);
+        engine.render_full_chunk(app.fractal.as_ref(), &app.get_view(), &config, 0, height);
+        engine.finalize(&config).unwrap()
+    }
+
+    #[test]
+    fn reset_and_normal_exports_match_processor_canvas_and_cache() {
+        use crate::color_pipeline::ColorProcessorType::{OrbitTrapOrigin, Palette, Smooth};
+
+        let mut failures = Vec::new();
+        for selected in [Smooth, OrbitTrapOrigin] {
+            let dir = TestDir::new();
+            let mut ui = TestUi::new(dir.0.clone(), 360.0, 400.0);
+            let mut files = std::collections::HashSet::new();
+            ui.settle();
+            ui.click(Palette.display_name());
+            ui.click(selected.display_name());
+
+            for reset in [false, true] {
+                if reset {
+                    ui.click("Reset All");
+                }
+                let expected = if reset { Palette } else { selected };
+                let frame = ui.settle();
+                let render = &ui.app.render;
+                let id = render.cached_texture.as_ref().unwrap().id();
+                assert!(frame.shapes.iter().any(|s| s.shape.texture_id() == id
+                    && s.clip_rect.intersects(s.shape.visual_bounding_rect())));
+                let (_, delta) = frame
+                    .textures_delta
+                    .set
+                    .iter()
+                    .find(|(key, _)| *key == id)
+                    .expect("Stable canvas must upload the completed texture");
+                let egui::ImageData::Color(texture) = &delta.image else {
+                    panic!("Expected a color canvas");
+                };
+                let cache = render.cached_image.clone().unwrap();
+                assert_eq!(texture.as_ref(), &cache);
+                let (w, h) = (cache.width() as u32, cache.height() as u32);
+                let controls = ui.app.controls.color_processor_type;
+                let view = ui.app.get_view().color_processor_type;
+                println!(
+                    "Canvas selected={selected:?} reset={reset} controls={controls:?} \
+                     view={view:?} expected={expected:?} texture=cache {w}x{h}"
+                );
+                assert_eq!(view, expected);
+                assert_eq!(cache.pixels, expected_pixels(&ui.app, expected, w, h));
+                if controls != expected {
+                    failures.push(format!("controls {controls:?} != {expected:?}"));
+                }
+
+                for (shortcut, scale) in [(true, 1), (false, 1), (false, 2), (false, 4)] {
+                    if !shortcut {
+                        ui.click(&format!("{scale}x"));
+                    }
+                    ui.save(shortcut);
+                    let status = &ui.app.interaction.status_message.as_ref().unwrap().0;
+                    let file = status
+                        .strip_prefix(&format!("Saved {scale}x: "))
+                        .unwrap_or_else(|| panic!("Unexpected save status: {status}"));
+                    assert_eq!(Path::new(file).parent(), Some(dir.0.as_path()));
+                    assert!(files.insert(file.to_owned()), "Reused export {file}");
+                    let png = image::open(file).unwrap().to_rgb8();
+                    assert_eq!(png.dimensions(), (w * scale, h * scale));
+                    let reference = if scale == 1 {
+                        &texture.pixels
+                    } else {
+                        &expected_pixels(&ui.app, expected, w * scale, h * scale)
+                    };
+                    let different = png
+                        .pixels()
+                        .zip(reference)
+                        .filter(|(pixel, color)| pixel.0 != [color.r(), color.g(), color.b()])
+                        .count();
+                    println!(
+                        "PNG selected={selected:?} reset={reset} shortcut={shortcut} \
+                         scale={scale} size={:?} different={different}/{}",
+                        png.dimensions(),
+                        reference.len()
+                    );
+                    if different != 0 {
+                        failures.push(format!(
+                            "{selected:?} reset={reset} shortcut={shortcut} \
+                             scale={scale} differences={different}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "Processor mismatches: {failures:?}");
+    }
 }
