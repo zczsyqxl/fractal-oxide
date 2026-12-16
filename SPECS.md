@@ -76,8 +76,12 @@ After you leave the search field, shortcuts resume on the next frame.
 Saving renders the image again with the current view, parameters, palette, and color processor.
 The app waits for this render to finish. At 1x, it also applies supersampling if enabled.
 
-On success, a brief status message shows the scale and saved path. By default, PNGs go in the `images` folder
-beside [config.json](#configuration). On Windows this is `%APPDATA%\fractal-oxide\images`.
+After a successful save, the sidebar briefly shows the scale and file path. The message
+may be out of view in a short window, and long paths may be cut off. Making the window
+taller can help. Check the output folder to confirm that the PNG was saved.
+
+By default, PNGs go in the `images` folder beside [config.json](#configuration).
+On Windows this is `%APPDATA%\fractal-oxide\images`.
 Both controls use the first free name, starting with `image.png`, `image_001.png`, and `image_002.png`.
 Numbering continues from `image_999.png` to `image_1000.png`. Each save reserves its name exclusively.
 If another save takes that name first, the app tries the next one without overwriting any file.
@@ -141,14 +145,22 @@ title bar or a new status message replaces it.
 2. Type any part of the name in **Search bookmarks**. Capitalization and spaces matter.
    For example, `a St` matches `Sea Star`, but `star` does not. If no names match, the list
    shows **No matching bookmarks**.
-3. Click a name to restore its view or **×** on that row to delete it. Matches keep their
+3. Left-click a name to restore its view or click **×** on that row to delete it. Matches keep their
    original order. If two results are named `Sea Star`, clicking **×** on the second
    deletes only the second bookmark, even when the filter hides earlier rows.
 4. Click **Clear search** or erase the text to see all remaining bookmarks.
 
 Each row leaves room for **×** to the right of the name. Short names appear in full.
-Long names are shortened to fit the row. Hover over a shortened name to see it in full.
-You can search for any part of the saved name, even the hidden ending.
+Long names are shortened to fit the row. You can still search for any part of the full name,
+including the hidden ending.
+
+Hover over a shortened name to see the full name wrapped across lines. If the text is
+too tall to fit, the preview says **Right-click to read the full name** instead.
+Move the pointer away to dismiss the preview.
+
+Right-click a shortened name to open a pop-up. Move the pointer into the pop-up and
+use the mouse wheel to scroll. Press **Esc** or click outside to close it.
+Reopening the pop-up takes you back to the top.
 
 Bookmarks from earlier versions are searchable. Bookmarks persist across sessions, but the
 search text resets when you restart the app.
