@@ -146,6 +146,10 @@ title bar or a new status message replaces it.
    deletes only the second bookmark, even when the filter hides earlier rows.
 4. Click **Clear search** or erase the text to see all remaining bookmarks.
 
+Each row leaves room for **×** to the right of the name. Short names appear in full.
+Long names are shortened to fit the row. Hover over a shortened name to see it in full.
+You can search for any part of the saved name, even the hidden ending.
+
 Bookmarks from earlier versions are searchable. Bookmarks persist across sessions, but the
 search text resets when you restart the app.
 
