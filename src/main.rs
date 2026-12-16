@@ -828,6 +828,25 @@ impl FractalApp {
             .filter(|(_, bookmark)| bookmark.name.contains(&self.bookmark_search))
     }
 
+    fn apply_control_changes(&mut self) {
+        let mut palette_only = false;
+        if let Some(view) = self.views.get_mut(&self.controls.fractal_type) {
+            palette_only = view.palette_type != self.controls.palette_type
+                && view.max_iterations == self.controls.max_iterations
+                && view.color_processor_type == self.controls.color_processor_type;
+            view.max_iterations = self.controls.max_iterations;
+            view.fractal_params = self.controls.pending_fractal_params.clone();
+            view.palette_type = self.controls.palette_type;
+            view.color_processor_type = self.controls.color_processor_type;
+        }
+        if palette_only && self.render.is_rendering {
+            // Compare the final selection at completion without disturbing other pending work.
+            self.minimap_dirty = true;
+        } else {
+            self.invalidate_cache();
+        }
+    }
+
     fn bookmark_search_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.bookmark_search)
@@ -883,10 +902,8 @@ impl FractalApp {
             false
         }
     }
-}
 
-impl eframe::App for FractalApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update_ui(&mut self, ctx: &egui::Context) {
         self.check_status_timeout();
 
         // Track actual window size for saving on exit
@@ -931,13 +948,7 @@ impl eframe::App for FractalApp {
                 }
 
                 if changed {
-                    if let Some(view) = self.views.get_mut(&self.controls.fractal_type) {
-                        view.max_iterations = self.controls.max_iterations;
-                        view.fractal_params = self.controls.pending_fractal_params.clone();
-                        view.palette_type = self.controls.palette_type;
-                        view.color_processor_type = self.controls.color_processor_type;
-                    }
-                    self.invalidate_cache();
+                    self.apply_control_changes();
                 }
 
                 ui.separator();
@@ -1315,7 +1326,9 @@ impl eframe::App for FractalApp {
 
             // Initial render check (pause when bookmark dialog is open)
             if !self.show_bookmark_dialog {
-                if self.render.cached_width == 0 || self.render.cached_height == 0 {
+                if !self.render.is_rendering
+                    && (self.render.cached_width == 0 || self.render.cached_height == 0)
+                {
                     self.invalidate_cache();
                 } else if self.render.render_delay > 0 {
                     self.render.render_delay -= 1;
@@ -1513,7 +1526,6 @@ impl eframe::App for FractalApp {
 
                             self.render.cached_width = config.width;
                             self.render.cached_height = config.height;
-                            self.render.needs_render = false;
                             self.render.is_rendering = false;
                             self.render.render_progress = 0.0;
                             self.interaction.zoom_preview = None;
@@ -1526,6 +1538,13 @@ impl eframe::App for FractalApp {
                             }
                             ctx.request_repaint();
                         }
+                    }
+
+                    // A full or partial pass uses the palette captured when it started.
+                    if !self.render.is_rendering
+                        && config.palette_type != self.controls.palette_type
+                    {
+                        self.render.needs_render = true;
                     }
                 }
             }
@@ -1562,6 +1581,12 @@ impl eframe::App for FractalApp {
                 ctx.request_repaint();
             }
         });
+    }
+}
+
+impl eframe::App for FractalApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
     }
 
     fn on_exit(&mut self, _ctx: Option<&eframe::glow::Context>) {
@@ -1730,5 +1755,152 @@ mod bookmark_tests {
         assert!(app.get_view().zoom < initial.zoom);
         app.show_bookmark_dialog = true;
         assert!(!frame(&mut app, false, vec![key(Key::S)]));
+    }
+}
+
+#[cfg(test)]
+mod palette_render_tests {
+    use super::*;
+
+    const TEST_WINDOW: egui::Vec2 = egui::vec2(CONTROL_PANEL_WIDTH + 64.0, 48.0);
+
+    // Drive the production update loop without a native window or a wall-clock delay.
+    fn frame(app: &mut FractalApp, ctx: &egui::Context) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, TEST_WINDOW)),
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.update_ui(ctx))
+    }
+
+    fn select(app: &mut FractalApp, palette: PaletteType) {
+        app.controls.palette_type = palette;
+        app.apply_control_changes();
+    }
+
+    // Each frame consumes at least one row. One more frame finalizes the pass.
+    fn finish_pass(app: &mut FractalApp, ctx: &egui::Context) {
+        let height = app.render.config.as_ref().unwrap().render_dimensions().1;
+        for _ in 0..height {
+            if app.render.render_chunk_start == height {
+                break;
+            }
+            frame(app, ctx);
+        }
+        assert_eq!(app.render.render_chunk_start, height);
+        frame(app, ctx);
+    }
+
+    fn assert_idle_image(app: &mut FractalApp, ctx: &egui::Context) {
+        assert!(!app.render.is_rendering && !app.render.needs_render);
+        let output = frame(app, ctx);
+        let texture = app.render.cached_texture.as_ref().unwrap().id();
+        let (_, delta) = output
+            .textures_delta
+            .set
+            .iter()
+            .find(|(id, _)| *id == texture)
+            .unwrap();
+        let egui::ImageData::Color(displayed) = &delta.image else {
+            panic!("Expected an RGB canvas texture");
+        };
+        let (width, height) = (displayed.width() as u32, displayed.height() as u32);
+        let mut export = image::RgbImage::new(width, height);
+        app.render_high_res(&mut export, width, height).unwrap();
+        assert!(displayed.pixels.iter().any(|p| *p != egui::Color32::BLACK));
+        for (pixel, expected) in displayed.pixels.iter().zip(export.pixels()) {
+            assert_eq!(pixel.to_array()[..3], expected.0);
+        }
+        frame(app, ctx);
+        assert!(!app.render.is_rendering && !app.render.needs_render);
+        assert!(app.render.config.is_none());
+    }
+
+    #[test]
+    fn latest_palette_restarts_render_without_input() {
+        let ctx = egui::Context::default();
+        let mut app = FractalApp::new(&AppConfig::default());
+        frame(&mut app, &ctx);
+        finish_pass(&mut app, &ctx);
+        app.reset_view();
+        app.invalidate_cache();
+        frame(&mut app, &ctx);
+        frame(&mut app, &ctx);
+        assert!(app.render.render_chunk_start > 0);
+        select(&mut app, PaletteType::Fire);
+        frame(&mut app, &ctx);
+        select(&mut app, PaletteType::Violet);
+        assert_eq!(
+            app.render.config.as_ref().unwrap().palette_type,
+            PaletteType::Classic
+        );
+        finish_pass(&mut app, &ctx);
+        assert_eq!(
+            app.render.config.as_ref().map(|c| c.palette_type),
+            Some(PaletteType::Violet),
+            "Completing Classic must start the latest requested palette"
+        );
+        finish_pass(&mut app, &ctx);
+        assert_idle_image(&mut app, &ctx);
+    }
+
+    #[test]
+    fn switching_palette_during_pan_recolors_the_whole_canvas() {
+        let ctx = egui::Context::default();
+        let mut app = FractalApp::new(&AppConfig::default());
+        frame(&mut app, &ctx);
+        finish_pass(&mut app, &ctx);
+        app.pan_view(1.0, 0.0);
+        frame(&mut app, &ctx);
+        let height = app.render.partial_render_regions[0].height;
+        select(&mut app, PaletteType::Violet);
+        for _ in 0..=height {
+            if app.render.partial_render_regions.is_empty() {
+                break;
+            }
+            frame(&mut app, &ctx);
+        }
+        assert!(app.render.partial_render_regions.is_empty());
+        assert_eq!(
+            app.render.config.as_ref().map(|c| c.palette_type),
+            Some(PaletteType::Violet)
+        );
+        finish_pass(&mut app, &ctx);
+        assert_idle_image(&mut app, &ctx);
+    }
+
+    #[test]
+    fn returning_to_active_palette_preserves_other_changes() {
+        let ctx = egui::Context::default();
+        let mut app = FractalApp::new(&AppConfig::default());
+        frame(&mut app, &ctx);
+        select(&mut app, PaletteType::Violet);
+        app.controls.max_iterations *= 2;
+        app.apply_control_changes();
+        select(&mut app, PaletteType::Classic);
+        finish_pass(&mut app, &ctx);
+        assert_eq!(
+            app.render.config.as_ref().map(|c| c.max_iterations),
+            Some(app.controls.max_iterations)
+        );
+        finish_pass(&mut app, &ctx);
+        assert_idle_image(&mut app, &ctx);
+    }
+
+    #[test]
+    fn returning_to_active_palette_skips_redundant_render() {
+        let ctx = egui::Context::default();
+        let mut app = FractalApp::new(&AppConfig::default());
+        frame(&mut app, &ctx);
+        select(&mut app, PaletteType::Violet);
+        frame(&mut app, &ctx);
+        select(&mut app, PaletteType::Classic);
+        finish_pass(&mut app, &ctx);
+        assert_idle_image(&mut app, &ctx);
+
+        select(&mut app, PaletteType::Violet);
+        frame(&mut app, &ctx);
+        finish_pass(&mut app, &ctx);
+        assert_idle_image(&mut app, &ctx);
     }
 }
