@@ -192,6 +192,8 @@ impl Default for RenderState {
 /// State related to mouse/keyboard interaction
 #[derive(Default)]
 struct InteractionState {
+    bookmark_reader_active: bool,
+    discard_reader_scroll: bool,
     drag_start: Option<egui::Pos2>,
     drag_current: Option<egui::Pos2>,
     zoom_preview: Option<ZoomPreview>,
@@ -823,7 +825,12 @@ impl FractalApp {
             .filter(|(_, bookmark)| bookmark.name.contains(&self.bookmark_search))
     }
 
-    fn bookmark_name_preview(ui: &mut egui::Ui, load: egui::Response, index: usize, name: &str) {
+    fn bookmark_name_preview(
+        ui: &mut egui::Ui,
+        load: egui::Response,
+        index: usize,
+        name: &str,
+    ) -> bool {
         let id = ui.make_persistent_id(("bookmark_name", index, name));
         let opening = load.secondary_clicked();
         if opening {
@@ -832,7 +839,7 @@ impl FractalApp {
 
         let open = ui.memory(|mem| mem.is_popup_open(id));
         if !open && !load.hovered() {
-            return;
+            return false;
         }
         let screen = ui.ctx().screen_rect();
         let margin =
@@ -857,8 +864,31 @@ impl FractalApp {
                     ui.add(egui::Label::new("Right-click to read the full name").wrap());
                 }
             });
-            return;
+            return false;
         }
+
+        // egui hit-tests the previous frame. Remove both layers on dismissal so
+        // the next press can reach the controls, even with no idle frame.
+        let bounds = ui.memory(|mem| mem.area_rect(id));
+        let dismiss = ui.input(|input| {
+            input.key_pressed(egui::Key::Escape)
+                || input.events.iter().any(|event| {
+                    matches!(event, egui::Event::PointerButton { pos, pressed: true, .. }
+                        if !bounds.is_some_and(|rect| rect.contains(*pos)))
+                })
+        });
+        if !opening && dismiss {
+            ui.memory_mut(|mem| mem.close_popup());
+            return false;
+        }
+
+        // Capture clicks and drags below the foreground reader, including its source button.
+        egui::Area::new(id.with("backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .default_size(screen.size())
+            .sense(egui::Sense::click_and_drag())
+            .show(ui.ctx(), |ui| ui.set_min_size(screen.size()));
 
         let side = if above > below {
             egui::AboveOrBelow::Above
@@ -870,7 +900,7 @@ impl FractalApp {
             id,
             &load,
             side,
-            egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+            egui::popup::PopupCloseBehavior::IgnoreClicks,
             |ui| {
                 ui.set_width(width);
                 ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
@@ -889,9 +919,11 @@ impl FractalApp {
                 }
             },
         );
+        true
     }
 
     fn bookmark_list_ui(&mut self, ui: &mut egui::Ui) {
+        let mut reader_open = false;
         let mut load_index = None;
         let mut delete_index = None;
         egui::ScrollArea::vertical()
@@ -921,7 +953,7 @@ impl FractalApp {
                             load_index = Some(i);
                         }
                         if truncated {
-                            Self::bookmark_name_preview(ui, load, i, &bookmark.name);
+                            reader_open |= Self::bookmark_name_preview(ui, load, i, &bookmark.name);
                         }
                         if ui.button("×").clicked() {
                             delete_index = Some(i);
@@ -929,6 +961,11 @@ impl FractalApp {
                     });
                 }
             });
+        // A press outside closes the reader before its matching release arrives.
+        self.interaction.discard_reader_scroll |=
+            self.interaction.bookmark_reader_active && !reader_open;
+        self.interaction.bookmark_reader_active = reader_open
+            || (self.interaction.bookmark_reader_active && ui.input(|i| i.pointer.any_down()));
         if let Some(i) = load_index {
             self.load_bookmark(i);
         }
@@ -999,11 +1036,25 @@ impl FractalApp {
             });
         }
     }
-}
 
-impl eframe::App for FractalApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update_ui(&mut self, ctx: &egui::Context) {
         self.check_status_timeout();
+        let reader_was_active = self.interaction.bookmark_reader_active;
+        if reader_was_active {
+            ctx.memory_mut(|mem| mem.stop_text_input());
+        }
+        // egui spreads wheel input across frames. Stop at the next real wheel event.
+        if self.interaction.discard_reader_scroll {
+            ctx.input_mut(|input| {
+                if reader_was_active || input.raw_scroll_delta == egui::Vec2::ZERO {
+                    self.interaction.discard_reader_scroll =
+                        input.smooth_scroll_delta != egui::Vec2::ZERO;
+                    input.smooth_scroll_delta = egui::Vec2::ZERO;
+                } else {
+                    self.interaction.discard_reader_scroll = false;
+                }
+            });
+        }
 
         // Track actual window size for saving on exit
         ctx.input(|i| {
@@ -1169,8 +1220,6 @@ impl eframe::App for FractalApp {
                 if show_bookmarks {
                     editing_bookmarks |= self.bookmark_search_ui(ui);
                 }
-                self.handle_shortcuts(ctx, editing_bookmarks);
-
                 // Show bookmark status message if present
                 if let Some((msg, _)) = &self.interaction.status_message {
                     ui.label(egui::RichText::new(msg).color(egui::Color32::YELLOW));
@@ -1178,6 +1227,13 @@ impl eframe::App for FractalApp {
 
                 if show_bookmarks {
                     self.bookmark_list_ui(ui);
+                }
+                if reader_was_active || self.interaction.bookmark_reader_active {
+                    // The reader has already handled scrolling. A release after Escape
+                    // can be over the canvas even though the reader is no longer drawn.
+                    ctx.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+                } else {
+                    self.handle_shortcuts(ctx, editing_bookmarks);
                 }
 
                 if self.interaction.drag_start.is_some() {
@@ -1654,6 +1710,12 @@ impl eframe::App for FractalApp {
             }
         });
     }
+}
+
+impl eframe::App for FractalApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
+    }
 
     fn on_exit(&mut self, _ctx: Option<&eframe::glow::Context>) {
         // Save window size on exit
@@ -1691,6 +1753,9 @@ fn main() -> eframe::Result {
         Box::new(|_cc| Ok(Box::new(FractalApp::new(&config)))),
     )
 }
+
+#[cfg(test)]
+use bookmark_tests::dirs;
 
 #[cfg(test)]
 mod bookmark_tests {
@@ -1813,6 +1878,465 @@ mod bookmark_tests {
         assert_eq!(app.get_view().zoom, initial.zoom);
         frame(&mut app, false, vec![key(Key::Minus)]);
         assert!(app.get_view().zoom < initial.zoom);
+    }
+
+    // Windows known folders can ignore APPDATA. Redirect all test paths before running the UI.
+    pub(super) mod dirs {
+        use super::*;
+
+        thread_local! {
+            static ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        }
+
+        pub fn reset() -> PathBuf {
+            let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .canonicalize()
+                .unwrap();
+            let tests = base.join("target").join("bookmark-input-tests");
+            std::fs::create_dir_all(&tests).unwrap();
+            assert_eq!(tests.canonicalize().unwrap(), tests);
+            // Concurrent tests can observe identical system timestamps on Windows.
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+            let root = loop {
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let path = tests.join(format!("{}-{id}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => break path,
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("Failed to create test directory: {err}"),
+                }
+            };
+            ROOT.set(Some(root.clone()));
+            root
+        }
+
+        pub fn config_dir() -> Option<PathBuf> {
+            ROOT.with_borrow(Clone::clone)
+        }
+
+        pub use config_dir as home_dir;
+        pub use config_dir as picture_dir;
+    }
+
+    struct ReaderReplay {
+        ctx: egui::Context,
+        app: FractalApp,
+        output: egui::FullOutput,
+        name: String,
+        images: PathBuf,
+        initial: serde_json::Value,
+        initial_view: String,
+        size: egui::Vec2,
+    }
+
+    impl ReaderReplay {
+        fn new(length: usize) -> Self {
+            let root = dirs::reset();
+            let config = AppConfig::config_path().unwrap();
+            let images = AppConfig::images_dir().unwrap();
+            assert!(config.starts_with(&root) && images.starts_with(&root));
+            assert!(!config.exists() && !images.exists());
+            let mut app = FractalApp::new(&AppConfig::default());
+            let name = "x".repeat(length);
+            app.add_bookmark(name.clone());
+            app.add_bookmark("Other".into());
+            app.add_bookmark("Third".into());
+            app.bookmarks[0].zoom = 2.0;
+            app.bookmarks[1].zoom = 7.0;
+            app.interaction.status_message = None;
+            app.render.needs_render = false;
+            app.render.cached_width = 1;
+            app.render.cached_height = 1;
+            app.render.cached_image = Some(egui::ColorImage::new([1, 1], egui::Color32::BLUE));
+            let initial = serde_json::to_value(&app.bookmarks).unwrap();
+            let mut replay = Self {
+                ctx: egui::Context::default(),
+                initial_view: format!("{:?}", app.get_view()),
+                size: NARROW,
+                app,
+                output: egui::FullOutput::default(),
+                name,
+                images,
+                initial,
+            };
+            replay.settle();
+            replay
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                events,
+                ..Default::default()
+            };
+            self.output = self.ctx.run(input, |ctx| self.app.update_ui(ctx));
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..STABLE_FRAMES {
+                self.frame(vec![]);
+            }
+        }
+
+        fn label(&self, name: &str, index: usize) -> egui::Pos2 {
+            self.output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => {
+                        Some(t.visual_bounding_rect().intersect(s.clip_rect).center())
+                    }
+                    _ => None,
+                })
+                .nth(index)
+                .expect("Missing widget")
+        }
+
+        fn open(&mut self) -> egui::Rect {
+            let point = self.label(&self.name, 0);
+            self.frame(vec![egui::Event::PointerMoved(point)]);
+            for pressed in [true, false] {
+                self.frame(vec![pointer(
+                    point,
+                    egui::PointerButton::Secondary,
+                    pressed,
+                )]);
+            }
+            self.settle();
+            assert!(self.active());
+            let text = self.label(&self.name, 1);
+            let layer = self.ctx.layer_id_at(text).unwrap();
+            assert_eq!(layer.order, egui::Order::Foreground);
+            self.ctx.memory(|mem| mem.area_rect(layer.id)).unwrap()
+        }
+
+        fn active(&self) -> bool {
+            self.ctx.memory(|mem| mem.any_popup_open())
+        }
+
+        fn unchanged(&self) -> bool {
+            serde_json::to_value(&self.app.bookmarks).unwrap() == self.initial
+                && format!("{:?}", self.app.get_view()) == self.initial_view
+                && self.app.export_scale == 1
+                && !self.app.show_bookmark_dialog
+                && self.app.bookmark_search.is_empty()
+                && self.app.interaction.status_message.is_none()
+                && !self.app.minimap_enabled
+                && !self.app.render.supersampling_enabled
+                && !self.app.render.adaptive_iterations
+                && !self.images.exists()
+        }
+
+        fn exit_matches(&mut self) -> bool {
+            eframe::App::on_exit(&mut self.app, None);
+            let config = AppConfig::load();
+            let zooms: Vec<_> = config.bookmarks.iter().map(|b| b.zoom).collect();
+            let length = config.bookmarks[0].name.len();
+            println!("exit reload zooms={zooms:?} first_name_len={length}");
+            serde_json::to_value(&config.bookmarks).unwrap() == self.initial
+        }
+    }
+
+    fn pointer(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn reader_dismissal_protects_bookmarks_and_saved_config() {
+        let mut failures = Vec::new();
+        for length in [REVIEW_LENGTH, TALL_LENGTH] {
+            for split in [false, true] {
+                for action in [
+                    "first", "second", "source", "other", "save", "setting", "scale",
+                ] {
+                    let mut run = ReaderReplay::new(length);
+                    let point = match action {
+                        "first" => run.label("×", 0),
+                        "second" => run.label("×", 1),
+                        "source" => run.label(&run.name, 0),
+                        "other" => run.label("Other", 0),
+                        "save" => run.label("Save (S)", 0),
+                        "scale" => run.label("2x", 0),
+                        _ => run.label("Show Minimap", 0),
+                    };
+                    let popup = run.open();
+                    let inside = popup.contains(point);
+                    if action == "save" {
+                        assert_eq!(inside, length == TALL_LENGTH);
+                    }
+                    let down = pointer(point, egui::PointerButton::Primary, true);
+                    let up = pointer(point, egui::PointerButton::Primary, false);
+                    run.frame(vec![egui::Event::PointerMoved(point)]);
+                    let mut intact = run.unchanged();
+                    if split {
+                        run.frame(vec![down]);
+                        intact &= run.unchanged();
+                        run.frame(vec![]);
+                        intact &= run.unchanged();
+                        run.frame(vec![up]);
+                    } else {
+                        run.frame(vec![down, up]);
+                    }
+                    let count = run.app.bookmarks.len();
+                    let zoom = run.app.get_view().zoom;
+                    intact &= run.unchanged() && run.active() == inside;
+                    run.frame(vec![]);
+                    intact &= run.unchanged() && run.active() == inside;
+                    let persisted = run.exit_matches();
+                    println!(
+                        "len={length} split={split} {action} at {point:?} popup={popup:?} \
+                         inside={inside} active={} release={count} zoom={zoom} \
+                         png={} disk_match={persisted}",
+                        run.active(),
+                        run.images.exists()
+                    );
+                    if !intact || !persisted {
+                        failures.push((length, split, action));
+                        continue;
+                    }
+                    if !inside {
+                        run.frame(vec![
+                            pointer(point, egui::PointerButton::Primary, true),
+                            pointer(point, egui::PointerButton::Primary, false),
+                        ]);
+                        match action {
+                            "first" | "second" => {
+                                let mut expected = run.initial.clone();
+                                let index = usize::from(action == "second");
+                                expected.as_array_mut().unwrap().remove(index);
+                                assert_eq!(
+                                    serde_json::to_value(&run.app.bookmarks).unwrap(),
+                                    expected
+                                );
+                            }
+                            "source" => assert_eq!(run.app.get_view().zoom, 2.0),
+                            "other" => assert_eq!(run.app.get_view().zoom, 7.0),
+                            "save" => assert!(run.images.read_dir().unwrap().next().is_some()),
+                            "scale" => assert_eq!(run.app.export_scale, 2),
+                            _ => assert!(run.app.minimap_enabled),
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "Leaked gestures: {failures:?}");
+    }
+
+    fn key_press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn reader_keys() -> Vec<egui::Event> {
+        vec![
+            key_press(egui::Key::S),
+            key_press(egui::Key::Plus),
+            key_press(egui::Key::ArrowRight),
+            key_press(egui::Key::Enter),
+            egui::Event::Text("s".to_owned()),
+        ]
+    }
+
+    #[test]
+    fn reader_dismissal_blocks_keys_and_drag_until_release() {
+        use egui::{Event::PointerMoved, PointerButton::Primary};
+        for length in [REVIEW_LENGTH, TALL_LENGTH] {
+            let mut run = ReaderReplay::new(length);
+            let canvas = run.ctx.read_response(egui::Id::new("canvas")).unwrap().rect;
+            let start = canvas.center_bottom() - egui::Vec2::Y * DRAG_THRESHOLD_PX;
+            let other = run.label("Other", 0);
+            let popup = run.open();
+            assert!(!popup.contains(start));
+            run.frame(reader_keys());
+            assert!(run.unchanged() && run.active());
+
+            let mut press = reader_keys();
+            press.extend([PointerMoved(start), pointer(start, Primary, true)]);
+            run.frame(press);
+            assert!(!run.active() && run.unchanged());
+            for point in [popup.center(), canvas.center(), other] {
+                let mut drag = reader_keys();
+                drag.push(PointerMoved(point));
+                drag.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, WHEEL_POINTS),
+                    modifiers: egui::Modifiers::NONE,
+                });
+                run.frame(drag);
+                assert!(run.unchanged());
+                assert!(run.app.interaction.drag_start.is_none());
+            }
+            let mut up = reader_keys();
+            up.push(pointer(other, Primary, false));
+            run.frame(up);
+            assert!(run.unchanged());
+            run.frame(vec![
+                pointer(other, Primary, true),
+                pointer(other, Primary, false),
+            ]);
+            assert_eq!(run.app.get_view().zoom, 7.0);
+        }
+    }
+
+    #[test]
+    fn reader_dismissal_preserves_search_and_next_click() {
+        use egui::{Event::PointerMoved, PointerButton::Primary};
+        for (length, size) in [
+            (REVIEW_LENGTH, NARROW),
+            (TALL_LENGTH, NARROW),
+            (REVIEW_LENGTH, LARGE),
+            (TALL_LENGTH, LARGE),
+        ] {
+            let mut run = ReaderReplay::new(length);
+            run.size = size;
+            run.settle();
+            let id = egui::Id::new("bookmark_search");
+            let search = run.ctx.read_response(id).unwrap().rect.center();
+            let popup = run.open();
+            assert_eq!(popup.contains(search), size == NARROW);
+            let mut click = reader_keys();
+            click.extend([
+                PointerMoved(search),
+                pointer(search, Primary, true),
+                pointer(search, Primary, false),
+            ]);
+            run.frame(click);
+            assert_eq!(run.active(), popup.contains(search));
+            assert!(run.unchanged());
+            assert!(!run.ctx.memory(|mem| mem.has_focus(id)));
+            if run.active() {
+                let mut esc = reader_keys();
+                esc.push(key_press(egui::Key::Escape));
+                run.frame(esc);
+            }
+            assert!(!run.active() && run.unchanged());
+            run.frame(vec![
+                pointer(search, Primary, true),
+                pointer(search, Primary, false),
+            ]);
+            run.frame(vec![key_press(egui::Key::S), egui::Event::Text("s".into())]);
+            assert_eq!(run.app.bookmark_search, "s");
+            assert!(!run.images.exists());
+        }
+    }
+
+    #[test]
+    fn reader_dismissal_allows_scrollbar_drag_across_the_boundary() {
+        use egui::{Event::PointerMoved, PointerButton::Primary};
+        let mut run = ReaderReplay::new(TALL_LENGTH);
+        let delete = run.label("×", 0);
+        let popup = run.open();
+        let bar_width = egui::style::ScrollStyle::solid().bar_width;
+        let handle = run
+            .output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(rect)
+                    if popup.contains_rect(rect.rect) && rect.rect.width() == bar_width =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.height().total_cmp(&b.height()))
+            .unwrap();
+        let start = handle.center();
+        run.frame(vec![PointerMoved(start), pointer(start, Primary, true)]);
+        run.frame(vec![PointerMoved(popup.right_bottom())]);
+        run.frame(vec![PointerMoved(delete)]);
+        run.frame(vec![pointer(delete, Primary, false)]);
+        run.settle();
+        assert!(run.unchanged() && run.active());
+        assert!(run.output.shapes.iter().any(|s| {
+            let egui::Shape::Text(text) = &s.shape else {
+                return false;
+            };
+            if text.galley.elided || text.galley.text() != run.name {
+                return false;
+            }
+            let last = text.galley.rows.last().unwrap().glyphs.last().unwrap();
+            let rect = last.logical_rect().translate(text.pos.to_vec2());
+            s.clip_rect.intersect(popup).contains_rect(rect)
+        }));
+        let mut events = reader_keys();
+        events.push(key_press(egui::Key::Escape));
+        run.frame(events);
+        assert!(run.unchanged() && !run.active());
+        run.frame(vec![
+            pointer(delete, Primary, true),
+            pointer(delete, Primary, false),
+        ]);
+        assert_eq!(run.app.bookmarks.len(), 2);
+    }
+
+    #[test]
+    fn reader_dismissal_does_not_consume_the_next_save() {
+        use egui::{Event::PointerMoved, PointerButton::Primary};
+        let mut run = ReaderReplay::new(REVIEW_LENGTH);
+        let save = run.label("Save (S)", 0);
+        let popup = run.open();
+        assert!(!popup.contains(save));
+        let mut outside = reader_keys();
+        outside.extend([
+            PointerMoved(save),
+            pointer(save, Primary, true),
+            pointer(save, Primary, false),
+        ]);
+        run.frame(outside);
+        assert!(run.unchanged() && !run.active());
+        run.frame(vec![
+            pointer(save, Primary, true),
+            pointer(save, Primary, false),
+        ]);
+        assert_eq!(run.images.read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn reader_dismissal_keeps_a_held_press_captured_after_escape() {
+        use egui::{Event::PointerMoved, PointerButton::Primary};
+        for length in [REVIEW_LENGTH, TALL_LENGTH] {
+            let mut run = ReaderReplay::new(length);
+            let canvas = run.ctx.read_response(egui::Id::new("canvas")).unwrap().rect;
+            let outside = canvas.center_bottom() - egui::Vec2::Y * DRAG_THRESHOLD_PX;
+            let inside = run.open().center();
+            run.frame(vec![PointerMoved(inside), pointer(inside, Primary, true)]);
+            run.frame(vec![key_press(egui::Key::Escape), key_press(egui::Key::S)]);
+            assert!(!run.active() && run.unchanged());
+            run.frame(vec![PointerMoved(outside)]);
+            let mut release = reader_keys();
+            release.extend([
+                pointer(outside, Primary, false),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::Vec2::Y,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            run.frame(release);
+            assert!(run.unchanged());
+            run.settle();
+            assert!(run.unchanged(), "Wheel momentum reached the canvas");
+            run.frame(vec![key_press(egui::Key::S)]);
+            assert_eq!(run.images.read_dir().unwrap().count(), 1);
+            run.frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::Vec2::Y,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            assert!(run.app.get_view().zoom > 1.0);
+        }
     }
 
     const NARROW: egui::Vec2 = egui::vec2(400.0, 550.0);
