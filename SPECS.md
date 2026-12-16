@@ -26,6 +26,10 @@
 Choose **Color Palette → Violet** to render the view and [export PNGs](#export-options) in violet.
 Points inside the set stay black. The color processor determines how other points map to the gradient.
 
+If you switch palettes during rendering, the app finishes the current pass. It automatically
+redraws the view if your final selection differs from the palette used for that pass.
+Wait for the redraw to finish before saving.
+
 - **Classic** (default) - Rainbow gradient (black -> blue -> cyan -> green -> yellow -> red -> white)
 - **Fire** - Heat map (black -> red -> orange -> yellow -> white)
 - **Ice** - Cold tones (black -> blue -> cyan -> white)
@@ -55,7 +59,8 @@ All processors receive full orbit data (final_z, orbit distances) via `compute_f
 - **Arrow Keys** - Pan view with pixel reuse optimization (reuses rendered pixels)
 - **+ / -** - Zoom in/out by 1.5x
 - **R** - Reset view to defaults
-- **Reset All** button - Reset the current fractal's view, palette, and parameters
+- **Reset All** button - Reset the current fractal's view and parameters. The view and PNG exports
+  use the **Classic** palette and **Standard Palette** color processor again.
 - **S** - [Save a PNG](#export-options) at 1x regardless of the selected scale
 - **Ctrl+Z** - Undo last view change
 - **Ctrl+Y** - Redo view change
@@ -64,9 +69,6 @@ App shortcuts pause while you name a bookmark or **Search bookmarks** has focus.
 After you leave the search field, shortcuts resume on the next frame.
 
 ### Export Options
-Wait for the view to finish rendering. If you see **Wait for rendering to finish before saving**,
-try again once the view is ready.
-
 - Press **S** for a 1x PNG.
 - Select **1x**, **2x**, or **4x** and click **Save (S)** to scale both dimensions.
   If both actions occur in the same frame, **S** takes priority and saves just one 1x PNG.
@@ -74,15 +76,20 @@ try again once the view is ready.
 Saving renders the image again with the current view, parameters, palette, and color processor.
 The app waits for this render to finish. At 1x, it also applies supersampling if enabled.
 
-The status message shows the scale and saved path. By default, PNGs go in the `images` folder
+On success, a brief status message shows the scale and saved path. By default, PNGs go in the `images` folder
 beside [config.json](#configuration). On Windows this is `%APPDATA%\fractal-oxide\images`.
 Both controls use the first free name, starting with `image.png`, `image_001.png`, and `image_002.png`.
 Numbering continues from `image_999.png` to `image_1000.png`. Each save reserves its name exclusively.
 If another save takes that name first, the app tries the next one without overwriting any file.
 
-If directory or file creation, PNG encoding, writing, or flushing fails, the status message
-identifies the failed step, path, and cause. An empty or incomplete file may remain.
-The next save skips that file.
+If the app cannot save, a separate **PNG export failed** window opens. Long messages wrap
+automatically. Scroll down to read more. The message stays until you click **×** in the
+title bar or a new status message replaces it.
+
+- **Wait for rendering to finish before saving** means the app created no file.
+  Try again when rendering finishes.
+- For directory or file creation, PNG encoding, write, or flush errors, the window shows the
+  failed step, path, and cause. An empty or incomplete file may remain. The next save skips it.
 
 ## UI Layout
 
@@ -98,8 +105,8 @@ The next save skips that file.
 - **Reset View (R)** | **Reset All** - Reset the view or the current fractal's settings
 - **Undo (^Z)** | **Redo (^Y)** - Side by side
 - **[Save (S)](#export-options)** - Button with 1x/2x/4x scale options
+- **Settings** - Supersampling (2x), Adaptive Iterations, and Show Minimap
 - **[Bookmarks](#bookmarks)** - Add, search, load, or delete saved views and check status messages
-- **Settings** - Supersampling, Adaptive Iterations, Minimap toggles
 - **Mouse** | **Keyboard** - Input reference
 - **About** - Opens About dialog with image and copyright
 
