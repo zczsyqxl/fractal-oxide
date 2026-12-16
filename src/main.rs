@@ -2,13 +2,14 @@ use eframe::egui;
 use image::{ImageBuffer, Rgb};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 mod color_pipeline;
 mod command;
 mod fractal;
 mod palette;
+mod png_export;
 mod renderer;
 mod ui;
 mod viewport;
@@ -395,68 +396,72 @@ impl FractalApp {
         self.set_view(state.view.clone());
     }
 
-    fn save_image(&self, scale_factor: u32) -> Result<PathBuf, String> {
-        let image = self
+    fn save_image(&self, directory: &Path, scale_factor: u32) -> Result<PathBuf, String> {
+        if self.render.needs_render || self.render.is_rendering || self.render.render_delay > 0 {
+            return Err("Wait for rendering to finish before saving".into());
+        }
+        let frame = self
             .render
             .cached_image
             .as_ref()
-            .ok_or("No image to save - wait for render to complete")?;
-
-        let fractal_name = match self.controls.fractal_type {
-            FractalType::Mandelbrot => "mandelbrot",
-            FractalType::Julia => "julia",
-            FractalType::BurningShip => "burning_ship",
-            FractalType::Tricorn => "tricorn",
-            FractalType::Celtic => "celtic",
-            FractalType::Newton => "newton",
-            FractalType::Biomorph => "biomorph",
-            FractalType::Phoenix => "phoenix",
-            FractalType::Multibrot => "multibrot",
-            FractalType::Spider => "spider",
-            FractalType::OrbitTrap => "orbit_trap",
-            FractalType::PickoverStalk => "pickover_stalk",
+            .ok_or("No image to save - wait for rendering to finish")?;
+        let scaled = |size: usize| {
+            u32::try_from(size)
+                .ok()
+                .and_then(|size| size.checked_mul(scale_factor))
+                .filter(|&size| size > 0)
+                .ok_or("Invalid PNG dimensions")
         };
-        let palette_name = match self.controls.palette_type {
-            PaletteType::Classic => "classic",
-            PaletteType::Fire => "fire",
-            PaletteType::Ice => "ice",
-            PaletteType::Grayscale => "grayscale",
-            PaletteType::Psychedelic => "psychedelic",
-        };
+        let width = scaled(frame.width())?;
+        let height = scaled(frame.height())?;
+        let mut image = ImageBuffer::new(width, height);
 
-        let base_width = image.width() as u32;
-        let base_height = image.height() as u32;
-        let width = base_width * scale_factor;
-        let height = base_height * scale_factor;
-
-        let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(width, height);
-
-        // If scale_factor is 1, use cached image directly
-        if scale_factor == 1 {
-            for (i, color) in image.pixels.iter().enumerate() {
-                let x = (i % base_width as usize) as u32;
-                let y = (i / base_width as usize) as u32;
-                img.put_pixel(x, y, Rgb([color.r(), color.g(), color.b()]));
+        // A render that finished after a palette change can have stale pixels
+        // even when idle. Use the frame only for dimensions and render afresh.
+        if scale_factor == 1 && self.render.supersampling_enabled {
+            let view = self.get_view();
+            let config = RenderConfig {
+                width,
+                height,
+                supersampling: true,
+                max_iterations: if self.render.adaptive_iterations {
+                    self.calculate_adaptive_iterations(view.zoom)
+                } else {
+                    self.controls.max_iterations
+                },
+                palette_type: self.controls.palette_type,
+                palette_offset: self.controls.palette_offset,
+                color_pipeline: color_pipeline::ColorPipeline::from_type(
+                    self.controls.color_processor_type,
+                ),
+            };
+            let region = RenderRegion {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            let chunk = self
+                .render
+                .engine
+                .render_region(&region, self.fractal.as_ref(), &view, &config, 0, height)
+                .ok_or("Could not render supersampled PNG")?;
+            for (pixel, color) in image.pixels_mut().zip(chunk.pixels) {
+                *pixel = Rgb([color.r(), color.g(), color.b()]);
             }
         } else {
-            // Render at higher resolution
-            self.render_high_res(&mut img, width, height)?;
+            self.render_high_res(&mut image, width, height)?;
         }
+        png_export::save(directory, &image)
+    }
 
-        let images_dir = AppConfig::images_dir()
-            .unwrap_or_else(AppConfig::images_dir_fallback);
-        std::fs::create_dir_all(&images_dir)
-            .map_err(|e| {
-                format!(
-                    "Failed to create images directory at {:?}: {}",
-                    images_dir, e
-                )
-            })?;
-        let filename = format!("{}_{}_{}x{}.png", fractal_name, palette_name, width, height);
-        let path = images_dir.join(&filename);
-        img.save(&path)
-            .map_err(|e| format!("Failed to save image: {}", e))?;
-        Ok(path)
+    fn save_and_report(&mut self, directory: &Path, shortcut: bool) {
+        let scale = if shortcut { 1 } else { self.export_scale };
+        let message = match self.save_image(directory, scale) {
+            Ok(path) => format!("Saved {scale}x: {}", path.display()),
+            Err(error) => format!("Error: {error}"),
+        };
+        self.set_status(message);
     }
 
     fn render_high_res(
@@ -818,6 +823,7 @@ impl FractalApp {
 impl eframe::App for FractalApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.check_status_timeout();
+        let mut save_shortcut = false;
 
         // Track actual window size for saving on exit
         ctx.input(|i| {
@@ -866,17 +872,8 @@ impl eframe::App for FractalApp {
                     self.redo();
                 }
 
-                // Save: S key
-                if i.key_pressed(egui::Key::S) {
-                    match self.save_image(1) {
-                        Ok(path) => {
-                            self.set_status(format!("Saved: {}", path.display()));
-                        }
-                        Err(e) => {
-                            self.set_status(format!("Error: {}", e));
-                        }
-                    }
-                }
+                // Apply palette and view changes before handling the shortcut.
+                save_shortcut = i.key_pressed(egui::Key::S);
             });
         }
 
@@ -959,15 +956,10 @@ impl eframe::App for FractalApp {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Save (S)").clicked() {
-                        match self.save_image(self.export_scale) {
-                            Ok(path) => self.set_status(format!(
-                                "Saved {}x: {}",
-                                self.export_scale,
-                                path.display()
-                            )),
-                            Err(e) => self.set_status(format!("Error: {}", e)),
-                        }
+                    if ui.button("Save (S)").clicked() || save_shortcut {
+                        let directory =
+                            AppConfig::images_dir().unwrap_or_else(AppConfig::images_dir_fallback);
+                        self.save_and_report(&directory, save_shortcut);
                     }
                     ui.radio_value(&mut self.export_scale, 1, "1x");
                     ui.radio_value(&mut self.export_scale, 2, "2x");
