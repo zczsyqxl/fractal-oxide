@@ -4,7 +4,7 @@
 
 ### [Key Features](README.md#key-features)
 
-### [Fractal Types](README.md#fractal-Types)
+### [Fractal Types](README.md#fractal-types)
 
 ### Display Features
 - **Mouse Coordinates** - Shows fractal coordinates under cursor
@@ -23,11 +23,15 @@
 - **Power=2 Fast Path** - All De Moivre-based fractals use direct algebraic formula when power=2 (3-5x faster)
 
 ### Color Palettes
-- **Classic** - Rainbow gradient (black -> blue -> cyan -> green -> yellow -> red -> white)
+Choose **Color Palette → Violet** to render the view and [export PNGs](#export-options) in violet.
+Points inside the set stay black. The color processor determines how other points map to the gradient.
+
+- **Classic** (default) - Rainbow gradient (black -> blue -> cyan -> green -> yellow -> red -> white)
 - **Fire** - Heat map (black -> red -> orange -> yellow -> white)
 - **Ice** - Cold tones (black -> blue -> cyan -> white)
 - **Grayscale** - Black to white gradient
 - **Psychedelic** - HSV cycling with adjustable offset
+- **Violet** - Linear RGB gradient from black (0, 0, 0) through (80, 40, 120) at the midpoint to (160, 80, 240)
 
 ### Color Processors
 Color processors transform fractal iteration data into colors using different algorithms.
@@ -42,8 +46,8 @@ All processors receive full orbit data (final_z, orbit distances) via `compute_f
 ### State Management
 - **Per-Fractal State** - Each fractal remembers its view position, zoom, iterations, palette, color processor, and parameters
 - **Per-Fractal Undo/Redo** - Separate 50-step command history for each fractal type
-- **Bookmarks** - Save interesting locations with names, including position, zoom, iterations, palette, color processor, and all fractal parameters
-- **Configuration File** - Saves actual window size, defaults, bookmarks, and settings to `~/.config/fractal-oxide/config.json`
+- **[Bookmarks](#bookmarks)** - Save views and find them by name
+- **[Configuration File](#configuration)** - Stores window size, defaults, bookmarks, and settings
 
 ### Interactive Controls
 - **Click + Drag** - Select zoom region
@@ -51,18 +55,34 @@ All processors receive full orbit data (final_z, orbit distances) via `compute_f
 - **Arrow Keys** - Pan view with pixel reuse optimization (reuses rendered pixels)
 - **+ / -** - Zoom in/out by 1.5x
 - **R** - Reset view to defaults
-- **Shift+R** - Reset all settings (view, palette, parameters)
-- **S** - Save image (1x, 2x and 4x resolutions)
+- **Reset All** button - Reset the current fractal's view, palette, and parameters
+- **S** - [Save a PNG](#export-options) at 1x regardless of the selected scale
 - **Ctrl+Z** - Undo last view change
 - **Ctrl+Y** - Redo view change
 
+App shortcuts pause while you name a bookmark or **Search bookmarks** has focus.
+After you leave the search field, shortcuts resume on the next frame.
 
 ### Export Options
-- **Save (S) with Radio Buttons** - Select 1x, 2x, or 4x resolution, then click Save
-- **High Resolution** - 2x and 4x renders at higher resolution for better quality
-- **Color Processor** - Exports use the current color processor (not just palette)
-- **Supersampling** - 2x internal render with box filter downsampling
-- All exports saved to `images/` directory with auto-generated filenames
+Wait for the view to finish rendering. If you see **Wait for rendering to finish before saving**,
+try again once the view is ready.
+
+- Press **S** for a 1x PNG.
+- Select **1x**, **2x**, or **4x** and click **Save (S)** to scale both dimensions.
+  If both actions occur in the same frame, **S** takes priority and saves just one 1x PNG.
+
+Saving renders the image again with the current view, parameters, palette, and color processor.
+The app waits for this render to finish. At 1x, it also applies supersampling if enabled.
+
+The status message shows the scale and saved path. By default, PNGs go in the `images` folder
+beside [config.json](#configuration). On Windows this is `%APPDATA%\fractal-oxide\images`.
+Both controls use the first free name, starting with `image.png`, `image_001.png`, and `image_002.png`.
+Numbering continues from `image_999.png` to `image_1000.png`. Each save reserves its name exclusively.
+If another save takes that name first, the app tries the next one without overwriting any file.
+
+If directory or file creation, PNG encoding, writing, or flushing fails, the status message
+identifies the failed step, path, and cause. An empty or incomplete file may remain.
+The next save skips that file.
 
 ## UI Layout
 
@@ -71,13 +91,14 @@ All processors receive full orbit data (final_z, orbit distances) via `compute_f
   - Fractal dropdown on left
   - Thread count and render time on right
 - **Color Palette** | **Color Processor** - Side by side with vertical separator
-  - Palette dropdown on left
+  - [Six palettes](#color-palettes) on the left
   - Color processor dropdown on right
 - **Iterations** - Slider for max iterations
 - **Fractal Parameters** - Dynamic controls based on fractal type
-- **Save (S)** - Button with 1x/2x/4x radio buttons inline
+- **Reset View (R)** | **Reset All** - Reset the view or the current fractal's settings
 - **Undo (^Z)** | **Redo (^Y)** - Side by side
-- **Bookmarks** - List with Add button, status messages shown here
+- **[Save (S)](#export-options)** - Button with 1x/2x/4x scale options
+- **[Bookmarks](#bookmarks)** - Add, search, load, or delete saved views and check status messages
 - **Settings** - Supersampling, Adaptive Iterations, Minimap toggles
 - **Mouse** | **Keyboard** - Input reference
 - **About** - Opens About dialog with image and copyright
@@ -108,11 +129,18 @@ All processors receive full orbit data (final_z, orbit distances) via `compute_f
 
 ## Bookmarks
 
-Save interesting locations for later:
-- Click "Bookmark" button to save current view
-- Each bookmark saves: name, fractal type, position, zoom, iterations, palette, color processor, and all fractal parameters
-- Click bookmark name to restore that view (including fractal-specific params like Julia c values)
-- Bookmarks persist across sessions in config file
+1. Under **Bookmarks**, click **Add**, enter a name, and click **Save**. The bookmark keeps the
+   fractal type, position, zoom, iterations, palette, color processor, and fractal parameters.
+2. Type any part of the name in **Search bookmarks**. Capitalization and spaces matter.
+   For example, `a St` matches `Sea Star`, but `star` does not. If no names match, the list
+   shows **No matching bookmarks**.
+3. Click a name to restore its view or **×** on that row to delete it. Matches keep their
+   original order. If two results are named `Sea Star`, clicking **×** on the second
+   deletes only the second bookmark, even when the filter hides earlier rows.
+4. Click **Clear search** or erase the text to see all remaining bookmarks.
+
+Bookmarks from earlier versions are searchable. Bookmarks persist across sessions, but the
+search text resets when you restart the app.
 
 ## Configuration
 
@@ -123,11 +151,14 @@ Settings are automatically saved to:
 
 Saved settings include:
 - Actual window size (tracked each frame, saved on exit)
-- Default fractal type and palette
+- Default fractal type and palette (`default_palette`)
 - Default iteration count
 - Supersampling preference
 - Adaptive iterations setting
-- All bookmarks (with full fractal state)
+- All bookmarks, each with its own palette (`palette_type`) and full fractal state
+
+Both palette fields accept `"Violet"`. Existing configurations and bookmarks keep their
+saved palette names. New configurations default to `"Classic"`.
 
 ## Project Layout
 
@@ -137,7 +168,8 @@ src/
 ├── ui/mod.rs            # Control panel UI components
 ├── fractal/mod.rs       # Fractal trait, compute_full(), & 12 implementations
 ├── fractal/registry.rs  # Fractal factory and registry
-├── palette/mod.rs       # Color palette system (5 palettes)
+├── palette/mod.rs       # Color palette system (6 palettes)
+├── png_export.rs        # Exclusive file creation and PNG encoding
 ├── color_pipeline.rs    # Color processor system (5 processors, FractalResult, OrbitData)
 ├── command.rs           # Command pattern for undo/redo (uses FractalViewState)
 ├── renderer/mod.rs      # Rendering engine with pan optimization
@@ -162,7 +194,10 @@ src/
 | Module | Coverage |
 |---|---|
 | `fractal/mod.rs` | All fractal types, compute_full, edge cases, parameter clamping |
-| `palette/mod.rs` | All palettes, HSV conversion, interpolation, offsets |
+| `main.rs` | Bookmark filtering, duplicate names, loading, deletion, older bookmarks, shortcut handling |
+| `ui/mod.rs` | Violet selection and render request |
+| `palette/mod.rs` | All palettes, HSV conversion, interpolation, offsets, configuration compatibility, Violet rendering and PNG colors |
+| `png_export.rs` | Naming, concurrent saves, export scales, render readiness, file and encoding errors |
 | `command.rs` | View/parameter commands, history, undo/redo, limits |
 | `color_pipeline.rs` | All processors, orbit data, smooth coloring |
 | `renderer/mod.rs` | Screen-to-fractal mapping, pan regions, downsampling |
