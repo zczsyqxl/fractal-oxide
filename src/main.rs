@@ -207,6 +207,7 @@ struct FractalApp {
     render: RenderState,
     interaction: InteractionState,
     bookmarks: Vec<Bookmark>,
+    bookmark_search: String,
     show_bookmark_dialog: bool,
     bookmark_name_input: String,
     minimap_enabled: bool,
@@ -292,6 +293,7 @@ impl FractalApp {
             render,
             interaction: InteractionState::default(),
             bookmarks: config.bookmarks.clone(),
+            bookmark_search: String::new(),
             show_bookmark_dialog: false,
             bookmark_name_input: String::new(),
             minimap_enabled: false,
@@ -813,22 +815,25 @@ impl FractalApp {
             Some(ctx.load_texture("minimap", image, egui::TextureOptions::default()));
         self.minimap_dirty = false;
     }
-}
 
-impl eframe::App for FractalApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.check_status_timeout();
+    fn matching_bookmarks(&self) -> impl Iterator<Item = (usize, &Bookmark)> {
+        self.bookmarks
+            .iter()
+            .enumerate()
+            .filter(|(_, bookmark)| bookmark.name.contains(&self.bookmark_search))
+    }
 
-        // Track actual window size for saving on exit
-        ctx.input(|i| {
-            if let Some(size) = i.viewport().inner_rect {
-                self.actual_window_width = size.width();
-                self.actual_window_height = size.height();
-            }
-        });
+    fn bookmark_search_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let search = ui.add(
+            egui::TextEdit::singleline(&mut self.bookmark_search)
+                .id(egui::Id::new("bookmark_search"))
+                .hint_text("Search bookmarks"),
+        );
+        search.has_focus() || search.lost_focus() || search.changed()
+    }
 
-        // Handle keyboard input (disable when bookmark dialog is open)
-        if !self.show_bookmark_dialog {
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, editing_bookmarks: bool) {
+        if !editing_bookmarks && !self.show_bookmark_dialog {
             ctx.input(|i| {
                 // Zoom controls: +/- keys
                 if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
@@ -879,6 +884,20 @@ impl eframe::App for FractalApp {
                 }
             });
         }
+    }
+}
+
+impl eframe::App for FractalApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.check_status_timeout();
+
+        // Track actual window size for saving on exit
+        ctx.input(|i| {
+            if let Some(size) = i.viewport().inner_rect {
+                self.actual_window_width = size.width();
+                self.actual_window_height = size.height();
+            }
+        });
 
         egui::SidePanel::left("controls")
             .default_width(CONTROL_PANEL_WIDTH)
@@ -1002,6 +1021,7 @@ impl eframe::App for FractalApp {
                 }
 
                 // Bookmark dialog
+                let mut editing_bookmarks = self.show_bookmark_dialog;
                 if self.show_bookmark_dialog {
                     ui.separator();
                     ui.label("Bookmark Name:");
@@ -1025,22 +1045,36 @@ impl eframe::App for FractalApp {
                         self.show_bookmark_dialog = true;
                         self.bookmark_name_input.clear();
                     }
+                    if !self.bookmark_search.is_empty() && ui.button("Clear search").clicked() {
+                        self.bookmark_search.clear();
+                    }
                 });
+
+                // Dispatch keys only after the field can claim input in this frame.
+                let show_bookmarks = !self.bookmarks.is_empty() || !self.bookmark_search.is_empty();
+                if show_bookmarks {
+                    editing_bookmarks |= self.bookmark_search_ui(ui);
+                }
+                self.handle_shortcuts(ctx, editing_bookmarks);
 
                 // Show bookmark status message if present
                 if let Some((msg, _)) = &self.interaction.status_message {
                     ui.label(egui::RichText::new(msg).color(egui::Color32::YELLOW));
                 }
 
-                if !self.bookmarks.is_empty() {
+                if show_bookmarks {
                     let mut load_index = None;
                     let mut delete_index = None;
                     egui::ScrollArea::vertical()
                         .max_height(BOOKMARK_SCROLL_HEIGHT)
                         .show(ui, |ui| {
-                            for i in 0..self.bookmarks.len() {
+                            let mut matches = self.matching_bookmarks().peekable();
+                            if matches.peek().is_none() {
+                                ui.label("No matching bookmarks");
+                            }
+                            for (i, bookmark) in matches {
                                 ui.horizontal(|ui| {
-                                    if ui.button(&self.bookmarks[i].name).clicked() {
+                                    if ui.button(&bookmark.name).clicked() {
                                         load_index = Some(i);
                                     }
                                     if ui.button("×").clicked() {
@@ -1567,4 +1601,128 @@ fn main() -> eframe::Result {
         options,
         Box::new(|_cc| Ok(Box::new(FractalApp::new(&config)))),
     )
+}
+
+#[cfg(test)]
+mod bookmark_tests {
+    use super::*;
+
+    fn app_with_bookmarks() -> FractalApp {
+        let mut app = FractalApp::new(&AppConfig::default());
+        for name in ["Start", "Sea Star", "Other", "Sea Star"] {
+            app.add_bookmark(name.to_owned());
+        }
+        app.bookmarks[3].zoom = 8.0;
+        app
+    }
+
+    fn indices(app: &FractalApp) -> Vec<usize> {
+        app.matching_bookmarks().map(|(i, _)| i).collect()
+    }
+
+    #[test]
+    fn substring_preserves_case_spaces_and_original_order() {
+        let mut app = app_with_bookmarks();
+        app.bookmark_search = "a St".into();
+        assert_eq!(indices(&app), [1, 3]);
+        app.bookmark_search = "Star ".into();
+        assert!(indices(&app).is_empty());
+        app.bookmark_search = "star".into();
+        assert!(indices(&app).is_empty());
+        app.bookmark_search.clear();
+        assert_eq!(indices(&app), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn load_and_delete_target_the_selected_duplicate() {
+        let mut app = app_with_bookmarks();
+        app.bookmark_search = "Sea".into();
+        let selected = indices(&app)[1];
+        app.load_bookmark(selected);
+        assert_eq!(app.get_view().zoom, 8.0);
+        app.delete_bookmark(selected);
+        assert_eq!(indices(&app), [1]);
+        assert_ne!(app.bookmarks[1].zoom, 8.0);
+        assert_eq!(app.bookmarks[0].name, "Start");
+        assert_eq!(app.bookmarks[2].name, "Other");
+    }
+
+    #[test]
+    fn non_first_match_uses_current_index_after_deletion() {
+        let mut app = app_with_bookmarks();
+        app.bookmark_search = "the".into();
+        assert_eq!(indices(&app), [2]);
+        app.delete_bookmark(indices(&app)[0]);
+        assert!(indices(&app).is_empty());
+        app.bookmark_search = "Sea".into();
+        assert_eq!(indices(&app), [1, 2]);
+        app.load_bookmark(indices(&app)[1]);
+        assert_eq!(app.get_view().zoom, 8.0);
+    }
+
+    #[test]
+    fn legacy_bookmark_loads_without_search_or_optional_fields() {
+        let mut json = serde_json::to_value(AppConfig::default()).unwrap();
+        json["bookmarks"] = serde_json::json!([{
+            "name": "Old view", "fractal_type": "Julia", "center_x": 0.25,
+            "center_y": 0.5, "zoom": 4.0, "max_iterations": 300, "palette_type": "Fire"
+        }]);
+        let config: AppConfig = serde_json::from_value(json).unwrap();
+        let mut app = FractalApp::new(&config);
+        assert!(app.bookmark_search.is_empty());
+        app.bookmark_search = "view".into();
+        app.load_bookmark(indices(&app)[0]);
+        assert_eq!(app.controls.fractal_type, FractalType::Julia);
+        assert_eq!(app.get_view().zoom, 4.0);
+        assert!(app.get_view().fractal_params.is_empty());
+        assert_eq!(
+            app.controls.color_processor_type,
+            color_pipeline::ColorProcessorType::default()
+        );
+    }
+
+    #[test]
+    fn search_blocks_shortcuts_until_the_frame_after_focus_loss() {
+        let mut app = app_with_bookmarks();
+        app.interaction.status_message = None;
+        let ctx = egui::Context::default();
+        let initial = app.get_view();
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |app: &mut FractalApp, focus: bool, events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                if focus {
+                    ctx.memory_mut(|mem| mem.request_focus(egui::Id::new("bookmark_search")));
+                }
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let editing = app.bookmark_search_ui(ui);
+                    app.handle_shortcuts(ctx, editing);
+                });
+            });
+        };
+
+        use egui::Key;
+        frame(
+            &mut app,
+            true,
+            vec![key(Key::S), egui::Event::Text("s".into())],
+        );
+        assert_eq!(app.bookmark_search, "s");
+        assert!(app.interaction.status_message.is_none());
+        frame(&mut app, false, vec![key(Key::ArrowLeft)]);
+        assert_eq!(app.get_view().center_x, initial.center_x);
+        frame(&mut app, false, vec![key(Key::Plus), key(Key::Enter)]);
+        assert_eq!(app.get_view().zoom, initial.zoom);
+        frame(&mut app, false, vec![key(Key::Minus)]);
+        assert!(app.get_view().zoom < initial.zoom);
+    }
 }
